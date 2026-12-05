@@ -1,25 +1,43 @@
-"""시험용 Postgres. pgserver(pip 로 설치되는 Postgres 16 + pgvector)를 임시 폴더에 띄우고,
-서버와 똑같이 marong DB 를 만들어 marong/schema.sql 을 슈퍼유저로 적용한다.
-봇은 서버와 같은 'marong' 계정(지우기 권한 없음)으로 접속한다.
-pgserver 는 시험에만 쓰므로 requirements.txt 에 없다: pip install pgserver"""
-import tempfile
+"""Compose의 전용 시험 Postgres에 격리된 DB와 역할을 만든다."""
+import os
 from pathlib import Path
 
-import pgserver
 import psycopg
+from psycopg import sql
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestDB:
     def __init__(self):
-        self.dir = tempfile.mkdtemp(prefix="marong-pg-")  # 경로에 빈칸이 없어야 함
-        self.srv = pgserver.get_server(self.dir, cleanup_mode="delete")
-        with psycopg.connect(self.srv.get_uri(), autocommit=True) as c:
-            c.execute("CREATE DATABASE marong")
-        self.admin_url = self.srv.get_uri("marong")
-        self.apply_schema()
-        self.app_url = self.admin_url.replace("postgres:@", "marong@", 1)
+        port = int(os.environ.get("MARONG_TEST_DB_PORT", "35401"))
+        if not 35400 <= port <= 35499:
+            raise ValueError("MARONG_TEST_DB_PORT must be in 35400-35499")
+        self.srv = self
+        self._port = port
+        self._admin = psycopg.connect(self.get_uri(), autocommit=True)
+        try:
+            if self._admin.execute("SHOW cluster_name").fetchone()[0] != "marong_compose_test":
+                raise RuntimeError("Not the dedicated Compose test database")
+            # Roles and some test database names are cluster-wide: serialize test instances.
+            self._admin.execute("SELECT pg_advisory_lock(78123001)")
+            existing = self._admin.execute("SELECT datname FROM pg_database WHERE datname IN ('marong', 'marong_pet')").fetchall()
+            if existing:
+                raise RuntimeError("Test databases already exist; inspect them before resetting the test volume")
+            self._roles = {row[0] for row in self._admin.execute("SELECT rolname FROM pg_roles")}
+            self._admin.execute("CREATE DATABASE marong")
+            self.admin_url = self.get_uri("marong")
+            self.apply_schema()
+            self.app_url = self.admin_url.replace("postgres:@", "marong@", 1)
+        except BaseException:
+            if hasattr(self, "_roles"):
+                self.close()
+            else:
+                self._admin.close()
+            raise
+
+    def get_uri(self, database="postgres"):
+        return f"postgresql://postgres:@127.0.0.1:{self._port}/{database}"
 
     def apply_schema(self) -> None:
         self.apply_sql(ROOT / "marong" / "schema.sql")
@@ -74,4 +92,13 @@ class TestDB:
             return cur.fetchall() if cur.description else []
 
     def close(self) -> None:
-        self.srv.cleanup()
+        if self._admin.closed:
+            return
+        try:
+            for name in ("marong_pet", "marong"):
+                self._admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+            roles = {row[0] for row in self._admin.execute("SELECT rolname FROM pg_roles")} - self._roles
+            for role in sorted(roles):
+                self._admin.execute(sql.SQL("DROP ROLE {} ").format(sql.Identifier(role)))
+        finally:
+            self._admin.close()  # releases the advisory lock even if cleanup fails
