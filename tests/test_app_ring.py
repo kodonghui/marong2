@@ -1,4 +1,4 @@
-"""마롱이 앱 3단계 시험(docs/app-ring.md TC-137~141·144): 진짜 Postgres(Compose), 가짜 FCM, 가짜 디스코드, 가짜 Claude.
+"""마롱이 앱 3단계 시험(docs/app-ring.md TC-137~141·144): 진짜 Postgres, 가짜 FCM, 가짜 디스코드, 가짜 Claude.
 네트워크와 실제 키는 쓰지 않아요.
 
 - TC-137 전화 약속 저장(call 칸, 시각 없음, 통화가 안 되는 친구, 반복, MARONG_APP_RING 없으면 call 칸 없음)

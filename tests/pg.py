@@ -1,6 +1,7 @@
-"""Compose의 전용 시험 Postgres에 격리된 DB와 역할을 만든다."""
+"""Compose 또는 pgserver의 시험 Postgres에 격리된 DB를 만든다."""
 import os
 import re
+import tempfile
 from pathlib import Path
 
 import psycopg
@@ -11,6 +12,26 @@ ROOT = Path(__file__).resolve().parent.parent
 
 class TestDB:
     def __init__(self):
+        has_port = "MARONG_TEST_DB_PORT" in os.environ
+        has_project = "COMPOSE_PROJECT_NAME" in os.environ
+        if has_port != has_project:
+            raise ValueError("Set both MARONG_TEST_DB_PORT and COMPOSE_PROJECT_NAME, or neither")
+        self._compose = has_port
+        if not self._compose:
+            import pgserver
+
+            self.dir = tempfile.mkdtemp(prefix="marong-pg-")
+            self.srv = pgserver.get_server(self.dir, cleanup_mode="delete")
+            try:
+                with psycopg.connect(self.srv.get_uri(), autocommit=True) as c:
+                    c.execute("CREATE DATABASE marong")
+                self.admin_url = self.srv.get_uri("marong")
+                self.apply_schema()
+                self.app_url = self.admin_url.replace("postgres:@", "marong@", 1)
+            except BaseException:
+                self.srv.cleanup()
+                raise
+            return
         port = int(os.environ["MARONG_TEST_DB_PORT"])
         project = os.environ["COMPOSE_PROJECT_NAME"]
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", project):
@@ -105,6 +126,9 @@ class TestDB:
             return cur.fetchall() if cur.description else []
 
     def close(self) -> None:
+        if not self._compose:
+            self.srv.cleanup()
+            return
         if self._admin.closed:
             return
         try:

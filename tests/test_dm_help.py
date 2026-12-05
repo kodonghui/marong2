@@ -1,5 +1,5 @@
 """DM 도우미 시험: 보내기 전 말 다듬기('야'로 부르기·한숨 이모티콘), 디스코드 DM 사진 받기, 쇼핑몰 상품 페이지
-읽기(web_fetch 설정·하루 상한·안내·인터넷 검색과 같이 붙기·꺼졌을 때 다시 답하기), 공부·쇼핑 지시문. 진짜 Postgres(Compose) + 가짜 디스코드 DM + 가짜 Claude
+읽기(web_fetch 설정·하루 상한·안내·인터넷 검색과 같이 붙기·꺼졌을 때 다시 답하기), 공부·쇼핑 지시문. 진짜 Postgres + 가짜 디스코드 DM + 가짜 Claude
 (서버 도구 응답 블록도 가짜). 네트워크·진짜 키·진짜 모델은 쓰지 않는다.
 실행: .venv/bin/python tests/test_dm_help.py"""
 import asyncio
