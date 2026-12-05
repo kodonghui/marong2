@@ -53,10 +53,10 @@
 
 ## 시험
 
-Python 3.12, 진짜 Postgres는 `pgserver`로 띄워요(카카오·디스코드·모델은 가짜).
+Python 3.12, 진짜 Postgres는 README의 Docker Compose 시험 DB로 띄워요(카카오·디스코드·모델은 가짜). 시험 전에 `COMPOSE_PROJECT_NAME`과 `MARONG_TEST_DB_PORT`를 export해요.
 
 ```bash
-uv venv --python 3.12 .venv && uv pip install --python .venv -r requirements.txt -r requirements-discord.txt pgserver
+uv venv --python 3.12 .venv && uv pip install --python .venv -r requirements.txt -r requirements-discord.txt
 .venv/bin/python tests/test_proactive.py   # 윈도는 .venv/Scripts/python
 ```
 

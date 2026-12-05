@@ -1,4 +1,4 @@
-"""TASK-138. Apply diary, listening and call-cost SQL to an isolated pgserver database."""
+"""TASK-138. Apply diary, listening and call-cost SQL to an isolated Compose database."""
 
 import re
 import subprocess

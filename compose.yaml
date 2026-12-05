@@ -9,7 +9,7 @@ services:
     volumes:
       - db_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -17,7 +17,7 @@ services:
     cpus: 1.0
   test-db:
     image: pgvector/pgvector:pg16
-    command: ["postgres", "-c", "cluster_name=marong_compose_test"]
+    command: ["postgres", "-c", "cluster_name=marong_test_${COMPOSE_PROJECT_NAME:-marong2}"]
     environment:
       POSTGRES_HOST_AUTH_METHOD: trust
     ports:
@@ -25,7 +25,7 @@ services:
     volumes:
       - test_db_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
       interval: 5s
       timeout: 3s
       retries: 12

@@ -1,4 +1,4 @@
-"""마롱이 앱 2단계 시험(docs/app-chat.md TC-119~131): 진짜 Postgres(pgserver), 가짜 Access 서명 키, 가짜 FCM,
+"""마롱이 앱 2단계 시험(docs/app-chat.md TC-119~131): 진짜 Postgres(Compose), 가짜 Access 서명 키, 가짜 FCM,
 가짜 Claude, 가짜 디스코드. 네트워크와 실제 키는 쓰지 않아요.
 
 - TC-119 Access 증명(서명·aud·iss·만료·허용 목록·키 목록 못 읽음)과 친구 찾기, Access 값이 없으면 꺼짐

@@ -1,6 +1,6 @@
 """tools/report.py(기록 리포트: 엑셀·구글 시트)를 진짜 Postgres 로 시험한다. 시트 웹 앱은 가짜(httpx.MockTransport).
 실행(윈도우): .venv\\Scripts\\python tests\\test_report.py   (리눅스·맥: .venv/bin/python tests/test_report.py)
-pgserver 가 필요함: pip install pgserver"""
+Compose 시험 DB 필요 (README 참고)"""
 import contextlib
 import hashlib
 import importlib.util
