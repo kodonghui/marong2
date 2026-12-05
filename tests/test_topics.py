@@ -1,5 +1,5 @@
 """Calls first and picture topics (docs/04-functional-spec/call-first.md, docs/10-wbs/call-first.md TASK-160~168)
-against real Postgres (pgserver) with the migration chain up to 018, a fake FCM, a fake Discord and a fake Claude.
+against real Postgres with the migration chain up to 018, a fake FCM, a fake Discord and a fake Claude.
 No network, no real key. The picture set is a fixture made here (tiny WebP files).
 
 - TASK-160 store: one topic a day, settings defaults, ring constraints, quiet days (SPEC-264), answers (SPEC-275)

@@ -1,7 +1,7 @@
 """디스코드 DM 반응 달기 시험: '[반응 ❤️]' 표시 빼기, 고른 이모지만 달기(한숨 이모티콘 안 됨), 너무 잦지 않게,
 답보다 먼저 달기, 실패해도 답은 감, 기록·로그에 표시나 친구 말이 안 남음, 카카오·선톡에는 안내가 없음,
 인터넷 검색과 같이(출처 줄은 그대로, 검색이 꺼져 다시 답할 때도 안내와 반응이 남음).
-진짜 Postgres(pgserver) + 가짜 디스코드 DM + 가짜 Claude. 네트워크·진짜 키·진짜 모델은 쓰지 않는다.
+진짜 Postgres + 가짜 디스코드 DM + 가짜 Claude. 네트워크·진짜 키·진짜 모델은 쓰지 않는다.
 실행: .venv/bin/python tests/test_reactions.py"""
 import asyncio
 from dataclasses import replace

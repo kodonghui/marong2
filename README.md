@@ -215,12 +215,36 @@ bash deploy/ovh.sh report 마롱이-리포트.xlsx 24   # 지난 24시간 대화
 - 서버 스레드는 그 리눅스 계정 권한을 그대로 가져요. 지금 `opc` 계정은 비밀번호 없는 sudo 가 되니, 스레드가 서버 전체를 바꿀 수 있어요. 더 안전하게 하려면 sudo 없는 계정을 따로 만들어 그 계정으로 Remote Control 을 켜고, 배포는 지금처럼 노트북의 `deploy/ovh.sh` 로 해요.
 - 공식 문서가 리눅스 서버를 직접 예로 들지는 않아서, 카드에 서버 폴더가 보이는지 한 번 확인해 보세요.
 
-## 시험(노트북)
+## Docker로 개발 환경 띄우기
 
-카카오·Claude 없이 진짜 Postgres(pgserver)로 전체 흐름을 시험해요.
+로컬 전용 PostgreSQL 16과 pgvector를 개발용과 시험용으로 나눠요. 두 DB는 각각 독립된 볼륨을 쓰며 비밀번호 없이 접속하므로 실제 데이터나 비밀값을 넣지 마세요. 외부 모델·카카오·디스코드는 Compose에 포함하지 않아요.
 
 ```bash
-uv venv --python 3.12 .venv && uv pip install --python .venv -r requirements.txt pgserver
+export COMPOSE_PROJECT_NAME=marong2 MARONG_DB_PORT=35400 MARONG_TEST_DB_PORT=35401
+sg docker -c 'docker compose -p marong2 up -d --wait'
+# 개발용 DB 초기화 (처음 한 번)
+sg docker -c 'docker compose -p marong2 exec -T db createdb -U postgres marong'
+sg docker -c 'docker compose -p marong2 exec -T db psql -U postgres -d marong -v ON_ERROR_STOP=1' < marong/schema.sql
+sg docker -c 'docker compose -p marong2 exec db psql -U postgres -d marong'
+# 개발 설정의 DATABASE_URL=postgresql://marong@127.0.0.1:35400/marong
+# 시험은 실행마다 시험 전용 DB를 만들고 정리해요.
+.venv/bin/python tests/test_proactive.py
+# 중지 (데이터 유지)
+sg docker -c 'docker compose -p marong2 stop'
+# 초기화 (개발·시험 데이터 볼륨 삭제)
+sg docker -c 'docker compose -p marong2 down -v'
+```
+
+`MARONG_DB_PORT`와 `MARONG_TEST_DB_PORT`의 기본값은 35400, 35401이며 35400~35499에서 변경할 수 있어요. 다른 작업 트리는 `COMPOSE_PROJECT_NAME`, `-p`의 이름과 두 포트를 모두 다르게 지정하세요. 시험에서는 `.env`만 읽지 않으므로 Compose를 쓰려면 위 두 환경 변수 `COMPOSE_PROJECT_NAME`과 `MARONG_TEST_DB_PORT`를 반드시 export하세요. 둘 다 없으면 pgserver를 쓰고, 하나만 있으면 오류로 멈춰요. 이름은 영문 소문자·숫자로 시작하는 40자 이내의 소문자·숫자·밑줄·하이픈으로 지정해요. 시험 DB는 프로젝트 이름을 확인하고 실행을 직렬화하며, 중단된 시험에서 남은 DB와 역할은 다음 시험이 정리해요. 시험 DB가 사용 중이면 5초 뒤 오류가 나므로 별도 시험은 앞 시험을 끝낸 뒤 실행해요. 서울 서버에서 Docker 그룹 권한이 현재 셸에 반영되기 전에는 위처럼 `sg docker -c`를 사용해요. 로컬 Python 의존성은 아래 시험 절을 따라 설치해요.
+
+## 시험(노트북)
+
+카카오·Claude 없이 진짜 Postgres로 전체 흐름을 시험해요. 서울 서버는 위 Compose 시험 DB를 쓰고, 노트북 등에서는 두 환경 변수를 모두 설정하지 않으면 pgserver가 임시 Postgres 16과 pgvector를 띄워요.
+
+```bash
+uv venv --python 3.12 .venv && uv pip install --python .venv -r requirements.txt -r requirements-discord.txt
+# Compose를 쓰지 않을 때만 추가 설치
+uv pip install --python .venv pgserver
 .venv/Scripts/python tests/test_e2e.py      # 게이트웨이·콜백·SDK·이름 저장·요약·말풍선·재연결·로그에 내용 없음
 .venv/Scripts/python tests/test_memory.py   # 저장소 권한·기억 모으기·요약·임베딩 검색·초기화가 안 지움·기록 보기
 .venv/Scripts/python tests/test_llm.py      # 주 키 실패 → 백업 키, 400 은 바로 실패

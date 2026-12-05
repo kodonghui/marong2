@@ -1,4 +1,4 @@
-"""Fresh call-test PostgreSQL using the repository's pgserver fixtures."""
+"""Fresh call-test PostgreSQL using the repository's test fixtures."""
 import atexit
 import json
 from pathlib import Path

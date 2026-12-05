@@ -1,6 +1,6 @@
 """인터넷 검색 시험: Claude 서버 도구 web_search 를 디스코드 DM 마롱이에 붙인 것.
 도구 정의·횟수 상한(답마다·하루, 한국 날짜)·끄기, 응답 글 잇기, pause_turn 이어 받기, 출처(보내는 글 끝에만, 기록에는 안 넣음),
-조직 설정에서 꺼졌을 때 도구 없이 다시 답하기. 진짜 Postgres(pgserver) + 가짜 디스코드 DM + 가짜 Claude.
+조직 설정에서 꺼졌을 때 도구 없이 다시 답하기. 진짜 Postgres + 가짜 디스코드 DM + 가짜 Claude.
 네트워크·진짜 키·진짜 모델은 쓰지 않는다.
 실행: .venv/bin/python tests/test_web_search.py"""
 import asyncio
