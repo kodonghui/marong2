@@ -1,6 +1,6 @@
 """저장소·본체·뒤 작업(요약·임베딩·기억 찾기)을 진짜 Postgres 로 시험한다. Claude·임베딩은 가짜.
 실행(윈도우): .venv\\Scripts\\python tests\\test_memory.py   (리눅스·맥: .venv/bin/python tests/test_memory.py)
-pgserver 가 필요함: pip install pgserver"""
+시험용 Postgres 필요 (README 참고)"""
 import asyncio
 import hashlib
 import json
