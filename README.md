@@ -221,21 +221,21 @@ bash deploy/ovh.sh report 마롱이-리포트.xlsx 24   # 지난 24시간 대화
 
 ```bash
 export COMPOSE_PROJECT_NAME=marong2 MARONG_DB_PORT=35400 MARONG_TEST_DB_PORT=35401
-sg docker -c 'docker compose -p marong2 up -d --wait'
+docker compose -p marong2 up -d --wait
 # 개발용 DB 초기화 (처음 한 번)
-sg docker -c 'docker compose -p marong2 exec -T db createdb -U postgres marong'
-sg docker -c 'docker compose -p marong2 exec -T db psql -U postgres -d marong -v ON_ERROR_STOP=1' < marong/schema.sql
-sg docker -c 'docker compose -p marong2 exec db psql -U postgres -d marong'
+docker compose -p marong2 exec -T db createdb -U postgres marong
+docker compose -p marong2 exec -T db psql -U postgres -d marong -v ON_ERROR_STOP=1 < marong/schema.sql
+docker compose -p marong2 exec db psql -U postgres -d marong
 # 개발 설정의 DATABASE_URL=postgresql://marong@127.0.0.1:35400/marong
 # 시험은 실행마다 시험 전용 DB를 만들고 정리해요.
 .venv/bin/python tests/test_proactive.py
 # 중지 (데이터 유지)
-sg docker -c 'docker compose -p marong2 stop'
-# 초기화 (개발·시험 데이터 볼륨 삭제)
-sg docker -c 'docker compose -p marong2 down -v'
+docker compose -p marong2 stop
+# 컨테이너와 네트워크만 내리기 (볼륨 유지)
+docker compose -p marong2 down
 ```
 
-`MARONG_DB_PORT`와 `MARONG_TEST_DB_PORT`의 기본값은 35400, 35401이며 35400~35499에서 변경할 수 있어요. 다른 작업 트리는 `COMPOSE_PROJECT_NAME`, `-p`의 이름과 두 포트를 모두 다르게 지정하세요. 시험에서는 `.env`만 읽지 않으므로 Compose를 쓰려면 위 두 환경 변수 `COMPOSE_PROJECT_NAME`과 `MARONG_TEST_DB_PORT`를 반드시 export하세요. 둘 다 없으면 pgserver를 쓰고, 하나만 있으면 오류로 멈춰요. 이름은 영문 소문자·숫자로 시작하는 40자 이내의 소문자·숫자·밑줄·하이픈으로 지정해요. 시험 DB는 프로젝트 이름을 확인하고 실행을 직렬화하며, 중단된 시험에서 남은 DB와 역할은 다음 시험이 정리해요. 시험 DB가 사용 중이면 5초 뒤 오류가 나므로 별도 시험은 앞 시험을 끝낸 뒤 실행해요. 서울 서버에서 Docker 그룹 권한이 현재 셸에 반영되기 전에는 위처럼 `sg docker -c`를 사용해요. 로컬 Python 의존성은 아래 시험 절을 따라 설치해요.
+`MARONG_DB_PORT`와 `MARONG_TEST_DB_PORT`의 기본값은 35400, 35401이며 35400~35499에서 변경할 수 있어요. 다른 작업 트리는 `COMPOSE_PROJECT_NAME`, `-p`의 이름과 두 포트를 모두 다르게 지정하세요. 시험에서는 `.env`만 읽지 않으므로 Compose를 쓰려면 위 두 환경 변수 `COMPOSE_PROJECT_NAME`과 `MARONG_TEST_DB_PORT`를 반드시 export하세요. 둘 다 없으면 pgserver를 쓰고, 하나만 있으면 오류로 멈춰요. 이름은 영문 소문자·숫자로 시작하는 40자 이내의 소문자·숫자·밑줄·하이픈으로 지정해요. 시험 DB는 프로젝트 이름을 확인하고 실행을 직렬화하며, 중단된 시험에서 남은 DB와 역할은 다음 시험이 정리해요. 시험 DB가 사용 중이면 5초 뒤 오류가 나므로 별도 시험은 앞 시험을 끝낸 뒤 실행해요. 서울 서버에서는 rootless Docker context를 선택해 위 명령을 실행해요. `docker context show`가 `rootless`인지 확인하고 `DOCKER_HOST`나 `DOCKER_CONTEXT`가 다른 엔진을 가리키지 않게 해요. 로컬 Python 의존성은 아래 시험 절을 따라 설치해요.
 
 ## 시험(노트북)
 
