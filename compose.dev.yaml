@@ -2,7 +2,7 @@ services:
   dev:
     build:
       context: .
-      dockerfile: docker/dev.Dockerfile
+      dockerfile: Dockerfile.dev
     image: ${SEOUL_DEV_IMAGE:?run through ./dev}
     pull_policy: build
     command: ["sleep", "infinity"]

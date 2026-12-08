@@ -15,7 +15,7 @@ repo=$(printf '%s' "$repository" | tr '[:upper:]._' '[:lower:]--' | sed 's/[^a-z
 work=$(basename "$ROOT" | tr '[:upper:]._' '[:lower:]--' | sed 's/[^a-z0-9-]/-/g')
 pathhash=$(printf %s "$ROOT" | sha256sum | cut -c1-8)
 project=$(printf '%s-%s' "$repo" "$work" | cut -c1-54)-$pathhash
-digest=$(cd "$ROOT" && { sha256sum docker/dev.Dockerfile; for f in docker/dev-setup.sh package-lock.json pnpm-lock.yaml yarn.lock uv.lock requirements.txt requirements-discord.txt tools/discord_voice/package-lock.json apps/android/package-lock.json Cargo.lock; do [ ! -f "$f" ] || sha256sum "$f"; done; } | sha256sum | cut -c1-12)
+digest=$(cd "$ROOT" && { sha256sum Dockerfile.dev; for f in docker/dev-setup.sh package-lock.json pnpm-lock.yaml yarn.lock uv.lock requirements.txt requirements-discord.txt tools/discord_voice/package-lock.json apps/android/package-lock.json Cargo.lock; do [ ! -f "$f" ] || sha256sum "$f"; done; } | sha256sum | cut -c1-12)
 SEOUL_DEV_IMAGE=seoul-dev/$repo:$digest
 export SEOUL_DEV_WORKTREE SEOUL_DEV_GIT_COMMON SEOUL_DEV_IMAGE
 state=${XDG_STATE_HOME:-$HOME/.local/state}/seoul-dev
@@ -48,7 +48,7 @@ case "$action" in
   up) up ;;
   setup) setup ;;
   run) [ "$#" -gt 0 ] || { echo 'usage: ./dev run COMMAND [ARGS...]' >&2; exit 2; }; setup; if [ -t 0 ] && [ -t 1 ]; then dc exec -w "$PWD" dev "$@"; else dc exec -T -w "$PWD" dev "$@"; fi ;;
-  down) dc down ;;
+  down) dc --profile db down ;;
   status) dc ps "$@" ;;
   port) dc port "$@" ;;
   db) sub=${1:-}; [ "$#" -eq 0 ] || shift; case "$sub" in up) dc --profile db up -d --wait db "$@";; down) dc --profile db stop db;; psql) dc --profile db exec db psql "$@";; *) echo 'usage: ./dev db up|down|psql' >&2; exit 2;; esac ;;
