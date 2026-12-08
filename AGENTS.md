@@ -53,7 +53,9 @@
 
 ## 시험
 
-Python 3.12, 진짜 Postgres는 서울 서버에서 README의 Docker Compose 시험 DB를 써요(카카오·디스코드·모델은 가짜). Compose를 쓸 때 `COMPOSE_PROJECT_NAME`과 `MARONG_TEST_DB_PORT`를 둘 다 export하고, 그 밖의 기기에서는 둘 다 설정하지 않으면 pgserver가 임시 DB를 띄워요.
+서울 서버에서는 DB 시험 전에 `./dev db up`을 실행하고 `./dev run .venv/bin/python tests/test_proactive.py`처럼 컨테이너에서 시험해요. 카카오·디스코드·모델은 가짜를 써요.
+
+다른 기기에서는 Python 3.12를 쓰고, 아래처럼 `COMPOSE_PROJECT_NAME`과 `MARONG_TEST_DB_PORT`를 둘 다 설정하지 않으면 pgserver가 임시 Postgres를 띄워요.
 
 ```bash
 uv venv --python 3.12 .venv && uv pip install --python .venv -r requirements.txt -r requirements-discord.txt

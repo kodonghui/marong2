@@ -17,9 +17,11 @@ services:
       - seoul-cache-gradle:/root/.gradle
       - seoul-cache-cargo:/usr/local/cargo/registry
     environment:
+      # These select the dedicated test DB; they do not set the host Compose project name.
       COMPOSE_PROJECT_NAME: seoul_dev
       MARONG_TEST_DB_PORT: "35401"
       MARONG_TEST_DB_HOST: db
+      PIP_CACHE_DIR: /root/.cache/uv/pip
     labels:
       com.corthex.seoul-dev: "1"
       com.corthex.worktree: ${SEOUL_DEV_WORKTREE}

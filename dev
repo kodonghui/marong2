@@ -30,7 +30,7 @@ dc() { select_network || return; docker compose -f "$ROOT/compose.dev.yaml" -p "
 network_dc() {
     exec 8>"$network_state/network.lock"
     flock -w 900 8 || { echo 'seoul-dev: network allocation timed out' >&2; return 1; }
-    if { [ "${1:-}" = up ] || { [ "${1:-}" = --profile ] && [ "${3:-}" = up ]; }; } && docker network inspect "${project}_default" >/dev/null 2>&1; then
+    if { [ "${1:-}" = create ] || { [ "${1:-}" = --profile ] && [ "${3:-}" = create ]; }; } && docker network inspect "${project}_default" >/dev/null 2>&1; then
         select_network || { flock -u 8; return 1; }
         case "$SEOUL_DEV_SUBNET" in
           10.213.*) ;;
@@ -38,19 +38,16 @@ network_dc() {
             current=$(docker inspect "${project}-dev-1" --format '{{.Config.Image}} {{.State.Running}}' 2>/dev/null || :)
             current_hash=$(docker inspect "${project}-dev-1" --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' 2>/dev/null || :)
             expected_hash=$(docker compose -f "$ROOT/compose.dev.yaml" -p "$project" config --hash dev 2>/dev/null || :)
-            if [ "${1:-}" = up ] && [ "$current" = "$SEOUL_DEV_IMAGE true" ] && [ -n "$current_hash" ] && [ "$expected_hash" = "dev $current_hash" ]; then
+            if [ "${1:-}" = create ] && [ "$current" = "$SEOUL_DEV_IMAGE true" ] && [ -n "$current_hash" ] && [ "$expected_hash" = "dev $current_hash" ]; then
                 echo 'seoul-dev: retaining the running legacy network; use ./dev down before applying configuration changes' >&2
                 flock -u 8
-                return 0
+                return 3
             fi
             echo 'seoul-dev: legacy network needs ./dev down before starting or changing services' >&2
             flock -u 8
             return 1
             ;;
         esac
-    fi
-    if [ "${build_needed:-0}" -eq 1 ] && [ "${1:-}" = up ] && docker image inspect "$SEOUL_DEV_IMAGE" >/dev/null 2>&1; then
-        set -- up -d --wait --no-build --pull never dev
     fi
     attempt=0
     while :; do
@@ -76,11 +73,15 @@ up() {
     mem_kb=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
     [ "${mem_kb:-0}" -ge 16777216 ] || echo 'seoul-dev: less than 16 GiB available memory' >&2
     echo "seoul-dev: preparing $project (log: $log)" >&2
+    # Builds and image pulls never hold the shared network-allocation lock.
     if [ "$build_needed" -eq 1 ]; then
-        network_dc up -d --wait dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
-    else
-        network_dc up -d --wait --no-build --pull never dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+        dc build dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
     fi
+    result=0
+    network_dc create --no-build --pull never dev >>"$log" 2>&1 || result=$?
+    [ "$result" -ne 3 ] || return 0
+    [ "$result" -eq 0 ] || { tail -n 20 "$log" >&2; return "$result"; }
+    dc up -d --wait --no-build --pull never dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
 }
 setup() {
     exec 9>"$state/$project.lock"
@@ -100,6 +101,6 @@ case "$action" in
   down) network_dc --profile db down ;;
   status) dc ps "$@" ;;
   port) dc port "$@" ;;
-  db) sub=${1:-}; [ "$#" -eq 0 ] || shift; case "$sub" in up) network_dc --profile db up -d --wait db "$@";; down) dc --profile db stop db;; psql) dc --profile db exec db psql "$@";; *) echo 'usage: ./dev db up|down|psql' >&2; exit 2;; esac ;;
+  db) sub=${1:-}; [ "$#" -eq 0 ] || shift; case "$sub" in up) dc --profile db pull --policy missing db && network_dc --profile db create --no-build --pull never db && dc --profile db up -d --wait --no-build --pull never db "$@";; down) dc --profile db stop db;; psql) dc --profile db exec db psql "$@";; *) echo 'usage: ./dev db up|down|psql' >&2; exit 2;; esac ;;
   *) echo 'usage: ./dev run|up|down|setup|status|port|db' >&2; exit 2 ;;
 esac
