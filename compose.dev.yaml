@@ -40,6 +40,11 @@ services:
     labels:
       com.corthex.seoul-dev: "1"
       com.corthex.worktree: ${SEOUL_DEV_WORKTREE}
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${SEOUL_DEV_SUBNET:?run through ./dev}
 volumes:
   db-data:
     labels:

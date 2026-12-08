@@ -19,19 +19,68 @@ digest=$(cd "$ROOT" && { sha256sum Dockerfile.dev; for f in docker/dev-setup.sh 
 SEOUL_DEV_IMAGE=seoul-dev/$repo:$digest
 export SEOUL_DEV_WORKTREE SEOUL_DEV_GIT_COMMON SEOUL_DEV_IMAGE
 state=${XDG_STATE_HOME:-$HOME/.local/state}/seoul-dev
-mkdir -p "$state"
+network_state=$HOME/.local/state/seoul-dev
+mkdir -p "$state" "$network_state"
 log=$state/$project.log
-dc() { docker compose -f "$ROOT/compose.dev.yaml" -p "$project" "$@"; }
+select_network() {
+    SEOUL_DEV_SUBNET=$("$ROOT/dev-network" "$project") || return
+    export SEOUL_DEV_SUBNET
+}
+dc() { select_network || return; docker compose -f "$ROOT/compose.dev.yaml" -p "$project" "$@"; }
+network_dc() {
+    exec 8>"$network_state/network.lock"
+    flock -w 900 8 || { echo 'seoul-dev: network allocation timed out' >&2; return 1; }
+    if { [ "${1:-}" = up ] || { [ "${1:-}" = --profile ] && [ "${3:-}" = up ]; }; } && docker network inspect "${project}_default" >/dev/null 2>&1; then
+        select_network || { flock -u 8; return 1; }
+        case "$SEOUL_DEV_SUBNET" in
+          10.213.*) ;;
+          *)
+            current=$(docker inspect "${project}-dev-1" --format '{{.Config.Image}} {{.State.Running}}' 2>/dev/null || :)
+            current_hash=$(docker inspect "${project}-dev-1" --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' 2>/dev/null || :)
+            expected_hash=$(docker compose -f "$ROOT/compose.dev.yaml" -p "$project" config --hash dev 2>/dev/null || :)
+            if [ "${1:-}" = up ] && [ "$current" = "$SEOUL_DEV_IMAGE true" ] && [ -n "$current_hash" ] && [ "$expected_hash" = "dev $current_hash" ]; then
+                echo 'seoul-dev: retaining the running legacy network; use ./dev down before applying configuration changes' >&2
+                flock -u 8
+                return 0
+            fi
+            echo 'seoul-dev: legacy network needs ./dev down before starting or changing services' >&2
+            flock -u 8
+            return 1
+            ;;
+        esac
+    fi
+    if [ "${build_needed:-0}" -eq 1 ] && [ "${1:-}" = up ] && docker image inspect "$SEOUL_DEV_IMAGE" >/dev/null 2>&1; then
+        set -- up -d --wait --no-build --pull never dev
+    fi
+    attempt=0
+    while :; do
+        result=0
+        output=$(dc "$@" 2>&1) || result=$?
+        [ -z "$output" ] || printf '%s\n' "$output" >&2
+        if [ "$result" -eq 0 ] || [ "$attempt" -ge 4 ]; then break; fi
+        printf '%s\n' "$output" | grep -qiE 'pool overlaps|subnet.*overlap|overlapping.*address' || break
+        attempt=$((attempt + 1))
+        echo 'seoul-dev: subnet collision, retrying' >&2
+    done
+    flock -u 8
+    return "$result"
+}
 up() {
     if ! docker image inspect "$SEOUL_DEV_IMAGE" >/dev/null 2>&1; then
       free_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
       if [ "$free_kb" -lt 41943040 ]; then echo "seoul-dev: less than 40 GiB free; refusing build" >&2; return 1; fi
-      dc build dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+      build_needed=1
+    else
+      build_needed=0
     fi
     mem_kb=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
     [ "${mem_kb:-0}" -ge 16777216 ] || echo 'seoul-dev: less than 16 GiB available memory' >&2
     echo "seoul-dev: preparing $project (log: $log)" >&2
-    dc up -d --wait --no-build dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+    if [ "$build_needed" -eq 1 ]; then
+        network_dc up -d --wait dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+    else
+        network_dc up -d --wait --no-build --pull never dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+    fi
 }
 setup() {
     exec 9>"$state/$project.lock"
@@ -48,9 +97,9 @@ case "$action" in
   up) up ;;
   setup) setup ;;
   run) [ "$#" -gt 0 ] || { echo 'usage: ./dev run COMMAND [ARGS...]' >&2; exit 2; }; setup; if [ -t 0 ] && [ -t 1 ]; then dc exec -w "$PWD" dev "$@"; else dc exec -T -w "$PWD" dev "$@"; fi ;;
-  down) dc --profile db down ;;
+  down) network_dc --profile db down ;;
   status) dc ps "$@" ;;
   port) dc port "$@" ;;
-  db) sub=${1:-}; [ "$#" -eq 0 ] || shift; case "$sub" in up) dc --profile db up -d --wait db "$@";; down) dc --profile db stop db;; psql) dc --profile db exec db psql "$@";; *) echo 'usage: ./dev db up|down|psql' >&2; exit 2;; esac ;;
+  db) sub=${1:-}; [ "$#" -eq 0 ] || shift; case "$sub" in up) network_dc --profile db up -d --wait db "$@";; down) dc --profile db stop db;; psql) dc --profile db exec db psql "$@";; *) echo 'usage: ./dev db up|down|psql' >&2; exit 2;; esac ;;
   *) echo 'usage: ./dev run|up|down|setup|status|port|db' >&2; exit 2 ;;
 esac
