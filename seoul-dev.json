@@ -1,0 +1,8 @@
+{
+  "_comment": "Set dump and check to nonempty argv arrays before enabling DB archival. Dump writes redacted SQL to stdout; check reads its gzip on stdin and exits zero only when it contains no secrets. An unset command always defers upload and volume deletion.",
+  "db_archive": {
+    "repository_slug": "",
+    "dump": [],
+    "check": []
+  }
+}

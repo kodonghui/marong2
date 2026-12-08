@@ -1,0 +1,56 @@
+#!/bin/sh
+# seoul-dev template version 1
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+SEOUL_DEV_WORKTREE=$ROOT
+SEOUL_DEV_GIT_COMMON=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)
+remote=$(git -C "$ROOT" config --get remote.origin.url || :)
+if [ -n "$remote" ]; then
+    repository=${remote##*/}; repository=${repository##*:}; repository=${repository%.git}
+else
+    repository=$(basename "$(dirname "$SEOUL_DEV_GIT_COMMON")")
+fi
+repo=$(printf '%s' "$repository" | tr '[:upper:]._' '[:lower:]--' | sed 's/[^a-z0-9-]/-/g; s/^[^a-z0-9]*//; s/-*$//')
+[ -n "$repo" ] || repo=project
+work=$(basename "$ROOT" | tr '[:upper:]._' '[:lower:]--' | sed 's/[^a-z0-9-]/-/g')
+pathhash=$(printf %s "$ROOT" | sha256sum | cut -c1-8)
+project=$(printf '%s-%s' "$repo" "$work" | cut -c1-54)-$pathhash
+digest=$(cd "$ROOT" && { sha256sum docker/dev.Dockerfile; for f in docker/dev-setup.sh package-lock.json pnpm-lock.yaml yarn.lock uv.lock requirements.txt requirements-discord.txt tools/discord_voice/package-lock.json apps/android/package-lock.json Cargo.lock; do [ ! -f "$f" ] || sha256sum "$f"; done; } | sha256sum | cut -c1-12)
+SEOUL_DEV_IMAGE=seoul-dev/$repo:$digest
+export SEOUL_DEV_WORKTREE SEOUL_DEV_GIT_COMMON SEOUL_DEV_IMAGE
+state=${XDG_STATE_HOME:-$HOME/.local/state}/seoul-dev
+mkdir -p "$state"
+log=$state/$project.log
+dc() { docker compose -f "$ROOT/compose.dev.yaml" -p "$project" "$@"; }
+up() {
+    if ! docker image inspect "$SEOUL_DEV_IMAGE" >/dev/null 2>&1; then
+      free_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
+      if [ "$free_kb" -lt 41943040 ]; then echo "seoul-dev: less than 40 GiB free; refusing build" >&2; return 1; fi
+      dc build dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+    fi
+    mem_kb=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
+    [ "${mem_kb:-0}" -ge 16777216 ] || echo 'seoul-dev: less than 16 GiB available memory' >&2
+    echo "seoul-dev: preparing $project (log: $log)" >&2
+    dc up -d --wait --no-build dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+}
+setup() {
+    exec 9>"$state/$project.lock"
+    flock -w 900 9 || { echo "seoul-dev: setup timed out (log: $log)" >&2; return 1; }
+    up
+    if [ -f "$ROOT/docker/dev-setup.sh" ] && [ ! -f "$state/$project-$digest.ready" ]; then
+      dc exec -T -w "$ROOT" dev sh "$ROOT/docker/dev-setup.sh" >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+    fi
+    touch "$state/$project-$digest.ready"
+    flock -u 9
+}
+action=${1:-help}; [ "$#" -eq 0 ] || shift
+case "$action" in
+  up) up ;;
+  setup) setup ;;
+  run) [ "$#" -gt 0 ] || { echo 'usage: ./dev run COMMAND [ARGS...]' >&2; exit 2; }; setup; if [ -t 0 ] && [ -t 1 ]; then dc exec -w "$PWD" dev "$@"; else dc exec -T -w "$PWD" dev "$@"; fi ;;
+  down) dc down ;;
+  status) dc ps "$@" ;;
+  port) dc port "$@" ;;
+  db) sub=${1:-}; [ "$#" -eq 0 ] || shift; case "$sub" in up) dc --profile db up -d --wait db "$@";; down) dc --profile db stop db;; psql) dc --profile db exec db psql "$@";; *) echo 'usage: ./dev db up|down|psql' >&2; exit 2;; esac ;;
+  *) echo 'usage: ./dev run|up|down|setup|status|port|db' >&2; exit 2 ;;
+esac

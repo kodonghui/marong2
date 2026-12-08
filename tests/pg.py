@@ -71,7 +71,10 @@ class TestDB:
             raise
 
     def get_uri(self, database="postgres"):
-        return f"postgresql://postgres:@127.0.0.1:{self._port}/{database}"
+        host = os.environ.get("MARONG_TEST_DB_HOST", "127.0.0.1")
+        if host not in ("127.0.0.1", "db"):
+            raise ValueError("Invalid MARONG_TEST_DB_HOST")
+        return f"postgresql://postgres:@{host}:{self._port}/{database}"
 
     def apply_schema(self) -> None:
         self.apply_sql(ROOT / "marong" / "schema.sql")

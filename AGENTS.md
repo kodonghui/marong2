@@ -89,3 +89,9 @@ uv pip install --python .venv pgserver  # Compose를 안 쓸 때만
 - `main`에 직접 올리기, PR 합치기(동희님이 해요).
 - 시험을 끄거나 건너뛰어 통과시키기.
 - 인계 절에 없는 기능 더하기, 다른 패키지의 파일 고치기(겹치는 파일은 [docs/10-wbs/README.md](docs/10-wbs/README.md#겹치는-파일)를 봐요).
+
+## 서울 서버 개발 환경
+
+- 코드 실행·시험·설치·DB는 이 작업공간의 컨테이너에서 `./dev run <명령>`으로만 실행해요. 호스트에서 Python, npm, Node, Gradle 등을 직접 실행하지 않아요.
+- DB는 `./dev db up`으로 시작하고 `./dev db down`으로 멈춰요. Git·gh·orca·검색은 호스트에서 써요.
+- 환경 변경 후 `./dev setup`으로 준비해요. 비밀값은 이미지·compose·저장소에 넣지 않아요. Android 에뮬레이터는 서버의 `~/qa-lab`에 둬요.
