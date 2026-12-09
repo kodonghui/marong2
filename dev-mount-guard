@@ -38,7 +38,7 @@ def stop(root, project):
             line = parts[1]
             if line == 'sleep infinity' or (line.startswith('/sbin/docker-init -- ') and line.endswith('sleep infinity')):
                 continue
-            raise RuntimeError('dev container has active processes; deferred')
+            raise RuntimeError('dev container has active processes; end them or run ./dev down before recreating it')
         run('docker', 'stop', '--time', '10', obj['Id'])
         if inspect([obj['Id']])[0]['State']['Running']:
             raise RuntimeError('dev container still running')

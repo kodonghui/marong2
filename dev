@@ -53,14 +53,6 @@ network_dc() {
         case "$SEOUL_DEV_SUBNET" in
           10.213.*) ;;
           *)
-            current=$(docker inspect "${project}-dev-1" --format '{{.Config.Image}} {{.State.Running}}' 2>/dev/null || :)
-            current_hash=$(docker inspect "${project}-dev-1" --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' 2>/dev/null || :)
-            expected_hash=$(docker compose -f "$ROOT/compose.dev.yaml" -f "$host_override" -p "$project" config --hash dev 2>/dev/null || :)
-            if [ "${1:-}" = create ] && [ "$current" = "$SEOUL_DEV_IMAGE true" ] && [ -n "$current_hash" ] && [ "$expected_hash" = "dev $current_hash" ]; then
-                echo 'seoul-dev: retaining the running legacy network; use ./dev down before applying configuration changes' >&2
-                flock -u 8
-                return 3
-            fi
             echo 'seoul-dev: legacy network needs ./dev down before starting or changing services' >&2
             flock -u 8
             return 1
@@ -95,11 +87,19 @@ up() {
     if [ "$build_needed" -eq 1 ]; then
         dc build dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
     fi
+    # A matching running container needs no new bind mounts and can serve concurrent runs.
+    host_override=$(python3 -I "$ROOT/dev-host-mounts" "$ROOT" "$project") || return 1
+    current=$(docker inspect "${project}-dev-1" --format '{{.Config.Image}} {{.State.Running}}' 2>/dev/null || :)
+    current_hash=$(docker inspect "${project}-dev-1" --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' 2>/dev/null || :)
+    expected_hash=$(dc config --hash dev 2>/dev/null || :)
+    if [ "$current" = "$SEOUL_DEV_IMAGE true" ] && [ -n "$current_hash" ] && [ "$expected_hash" = "dev $current_hash" ]; then
+        return 0
+    fi
+    # Recheck after stopping: the first probe may have raced with container code.
     python3 -I "$ROOT/dev-mount-guard" stop "$ROOT" "$project" || return 1
     host_override=$(python3 -I "$ROOT/dev-host-mounts" "$ROOT" "$project") || return 1
     result=0
     network_dc create --no-build --pull never dev >>"$log" 2>&1 || result=$?
-    [ "$result" -ne 3 ] || return 0
     [ "$result" -eq 0 ] || { tail -n 20 "$log" >&2; return "$result"; }
     if ! python3 -I "$ROOT/dev-mount-guard" verify "$ROOT" "$project" "$host_override"; then
         dc rm -s -f dev >>"$log" 2>&1 || echo 'seoul-dev: failed to remove unverified container' >&2
@@ -118,10 +118,10 @@ setup() {
 case "$action" in
   up) up ;;
   setup) setup ;;
-  run) [ "$#" -gt 0 ] || { echo 'usage: ./dev run COMMAND [ARGS...]' >&2; exit 2; }; setup; if [ -t 0 ] && [ -t 1 ]; then dc exec -w "$PWD" dev "$@"; else dc exec -T -w "$PWD" dev "$@"; fi ;;
+  run) [ "$#" -gt 0 ] || { echo 'usage: ./dev run COMMAND [ARGS...]' >&2; exit 2; }; setup; flock -u 9; exec 9>&-; if [ -t 0 ] && [ -t 1 ]; then dc exec -w "$PWD" dev "$@"; else dc exec -T -w "$PWD" dev "$@"; fi ;;
   down) network_dc --profile db down ;;
   status) dc ps "$@" ;;
   port) dc port "$@" ;;
-  db) sub=${1:-}; [ "$#" -eq 0 ] || shift; case "$sub" in up) dc --profile db pull --policy missing db && network_dc --profile db create --no-build --pull never db && dc --profile db up -d --wait --no-build --pull never db "$@";; down) dc --profile db stop db;; psql) dc --profile db exec db psql "$@";; *) echo 'usage: ./dev db up|down|psql' >&2; exit 2;; esac ;;
+  db) sub=${1:-}; [ "$#" -eq 0 ] || shift; case "$sub" in up) dc --profile db pull --policy missing db && network_dc --profile db create --no-build --pull never db && dc --profile db up -d --wait --no-build --pull never db "$@";; down) dc --profile db stop db;; psql) flock -u 9; exec 9>&-; dc --profile db exec db psql "$@";; *) echo 'usage: ./dev db up|down|psql' >&2; exit 2;; esac ;;
   *) echo 'usage: ./dev run|up|down|setup|status|port|db' >&2; exit 2 ;;
 esac
