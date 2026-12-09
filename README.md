@@ -290,3 +290,5 @@ uv pip install --python .venv pgserver
 | `tools/report.py`, `tools/sheet.gs` | 기록 리포트(엑셀)와 구글 시트 5분 갱신·메뉴 '지금 새로고침'(서버가 보내고 시트의 Apps Script 가 씀) |
 | `tools/galaxy_test/` | 통화 갤럭시 시험(기능 명세 7.1): 시험 페이지와 작은 서버, `bash deploy/ovh.sh galaxy-test start` 로 켬. [설명](tools/galaxy_test/README.md) |
 | `docs/design.md` | 저장 설계와 이유 |
+
+개발 컨테이너는 악성 코드에 대한 완전한 격리 장치가 아니다. 없던 최상위 단일 설정 파일은 생성될 수 있고 Git 무시 규칙에 따라 보이지 않을 수 있으며, 추적되는 실행기와 Compose 파일은 수정 가능하므로 git diff를 확인해야 한다. 하위 폴더의 중첩 Git 저장소는 루트 git status에 안 보일 수 있으므로 모르는 하위 저장소에서 호스트 Git을 실행하지 않는다.

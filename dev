@@ -22,12 +22,22 @@ state=${XDG_STATE_HOME:-$HOME/.local/state}/seoul-dev
 network_state=$HOME/.local/state/seoul-dev
 mkdir -p "$state" "$network_state"
 log=$state/$project.log
-host_override=$("$ROOT/dev-host-mounts" "$ROOT" "$project")
+host_override=
+if [ "${1:-help}" != down ]; then
+    host_override=$(python3 -I "$ROOT/dev-host-mounts" "$ROOT" "$project")
+fi
 select_network() {
-    SEOUL_DEV_SUBNET=$("$ROOT/dev-network" "$project") || return
+    SEOUL_DEV_SUBNET=$(python3 -I "$ROOT/dev-network" "$project") || return
     export SEOUL_DEV_SUBNET
 }
-dc() { select_network || return; docker compose -f "$ROOT/compose.dev.yaml" -f "$host_override" -p "$project" "$@"; }
+dc() {
+    select_network || return
+    if [ -n "$host_override" ]; then
+        docker compose -f "$ROOT/compose.dev.yaml" -f "$host_override" -p "$project" "$@"
+    else
+        docker compose -f "$ROOT/compose.dev.yaml" -p "$project" "$@"
+    fi
+}
 network_dc() {
     exec 8>"$network_state/network.lock"
     flock -w 900 8 || { echo 'seoul-dev: network allocation timed out' >&2; return 1; }

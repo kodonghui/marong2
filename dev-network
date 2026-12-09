@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
 """Choose a non-overlapping /26 for a Compose project; never create networks."""
 import hashlib
 import ipaddress
