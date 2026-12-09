@@ -14,10 +14,18 @@ def main():
     state = Path.home() / '.local/state/seoul-dev/mounts'
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     volumes = []
-    for name in ('.claude', '.codex', '.envrc', '.vscode', '.githooks'):
-        path = root / name
-        if path.is_symlink():
+    directories = ('.claude', '.codex')
+    optional = ('.mcp.json', '.envrc', '.vscode', '.githooks')
+    for name in directories + optional:
+        if (root / name).is_symlink():
             raise ValueError('host execution setting is a symlink: ' + name)
+    for name in directories:
+        path = root / name
+        path.mkdir(mode=0o700, exist_ok=True)
+        if not path.is_dir():
+            raise ValueError('host execution setting is not a directory: ' + name)
+    for name in directories + optional:
+        path = root / name
         if path.exists():
             volumes.append({'type': 'bind', 'source': str(path), 'target': str(path),
                             'read_only': True, 'bind': {'create_host_path': False}})
