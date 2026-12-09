@@ -22,11 +22,12 @@ state=${XDG_STATE_HOME:-$HOME/.local/state}/seoul-dev
 network_state=$HOME/.local/state/seoul-dev
 mkdir -p "$state" "$network_state"
 log=$state/$project.log
+host_override=$("$ROOT/dev-host-mounts" "$ROOT" "$project")
 select_network() {
     SEOUL_DEV_SUBNET=$("$ROOT/dev-network" "$project") || return
     export SEOUL_DEV_SUBNET
 }
-dc() { select_network || return; docker compose -f "$ROOT/compose.dev.yaml" -p "$project" "$@"; }
+dc() { select_network || return; docker compose -f "$ROOT/compose.dev.yaml" -f "$host_override" -p "$project" "$@"; }
 network_dc() {
     exec 8>"$network_state/network.lock"
     flock -w 900 8 || { echo 'seoul-dev: network allocation timed out' >&2; return 1; }
@@ -37,7 +38,7 @@ network_dc() {
           *)
             current=$(docker inspect "${project}-dev-1" --format '{{.Config.Image}} {{.State.Running}}' 2>/dev/null || :)
             current_hash=$(docker inspect "${project}-dev-1" --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' 2>/dev/null || :)
-            expected_hash=$(docker compose -f "$ROOT/compose.dev.yaml" -p "$project" config --hash dev 2>/dev/null || :)
+            expected_hash=$(docker compose -f "$ROOT/compose.dev.yaml" -f "$host_override" -p "$project" config --hash dev 2>/dev/null || :)
             if [ "${1:-}" = create ] && [ "$current" = "$SEOUL_DEV_IMAGE true" ] && [ -n "$current_hash" ] && [ "$expected_hash" = "dev $current_hash" ]; then
                 echo 'seoul-dev: retaining the running legacy network; use ./dev down before applying configuration changes' >&2
                 flock -u 8

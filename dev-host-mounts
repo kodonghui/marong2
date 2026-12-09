@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Generate a Compose override protecting existing host execution settings."""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+def main():
+    if len(sys.argv) != 3 or not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', sys.argv[2]):
+        raise ValueError('invalid worktree or project')
+    root = Path(sys.argv[1]).resolve(strict=True)
+    state = Path.home() / '.local/state/seoul-dev/mounts'
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    volumes = []
+    for name in ('.claude', '.codex', '.envrc', '.vscode', '.githooks'):
+        path = root / name
+        if path.is_symlink():
+            raise ValueError('host execution setting is a symlink: ' + name)
+        if path.exists():
+            volumes.append({'type': 'bind', 'source': str(path), 'target': str(path),
+                            'read_only': True, 'bind': {'create_host_path': False}})
+    value = json.dumps({'services': {'dev': {'volumes': volumes}}}, sort_keys=True) + '\n'
+    target = state / (sys.argv[2] + '.json')
+    if not target.exists() or target.read_text() != value:
+        fd, temp = tempfile.mkstemp(prefix='.mounts-', dir=state, text=True)
+        try:
+            with os.fdopen(fd, 'w') as f: f.write(value)
+            os.replace(temp, target)
+        finally:
+            if os.path.exists(temp): os.unlink(temp)
+    print(target)
+
+if __name__ == '__main__':
+    try: main()
+    except (OSError, ValueError) as e:
+        print('seoul-dev host protection:', str(e), file=sys.stderr)
+        sys.exit(1)
