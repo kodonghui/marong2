@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -9,6 +10,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT/'templates/seoul-dev' if (ROOT/'templates/seoul-dev/dev').exists() else ROOT
 
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("flock") and shutil.which("git"),
+                     "requires Linux flock and git")
 class ConcurrentRunsTest(unittest.TestCase):
     def test_matching_running_container_allows_overlapping_runs(self):
         with tempfile.TemporaryDirectory() as raw:
