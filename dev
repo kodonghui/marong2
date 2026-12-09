@@ -72,6 +72,19 @@ network_dc() {
     flock -u 8
     return "$result"
 }
+ensure_shared_caches() {
+    # Only the known external cache volumes used by this Compose project are provisioned.
+    caches=$(dc config --volumes) || { echo 'seoul-dev: cannot inspect cache configuration' >&2; return 1; }
+    for name in npm pnpm uv gradle cargo; do
+        cache=seoul-cache-$name
+        printf '%s\n' "$caches" | grep -Fxq "$cache" || continue
+        if ! docker volume inspect "$cache" >/dev/null 2>&1; then
+            security=$(docker info --format '{{json .SecurityOptions}}') || { echo 'seoul-dev: cannot inspect Docker security options' >&2; return 1; }
+            case "$security" in *'"name=rootless"'*) ;; *) echo 'seoul-dev: rootless Docker is required to create caches' >&2; return 1 ;; esac
+            docker volume create --label com.corthex.seoul-dev-cache=1 "$cache" >/dev/null || return 1
+        fi
+    done
+}
 up() {
     if ! docker image inspect "$SEOUL_DEV_IMAGE" >/dev/null 2>&1; then
       free_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
@@ -89,6 +102,7 @@ up() {
     fi
     # A matching running container needs no new bind mounts and can serve concurrent runs.
     host_override=$(python3 -I "$ROOT/dev-host-mounts" "$ROOT" "$project") || return 1
+    ensure_shared_caches || return 1
     current=$(docker inspect "${project}-dev-1" --format '{{.Config.Image}} {{.State.Running}}' 2>/dev/null || :)
     current_hash=$(docker inspect "${project}-dev-1" --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' 2>/dev/null || :)
     expected_hash=$(dc config --hash dev 2>/dev/null || :)
@@ -109,10 +123,16 @@ up() {
 }
 setup() {
     up
-    if [ -f "$ROOT/docker/dev-setup.sh" ] && [ ! -f "$state/$project-$digest.ready" ]; then
-      dc exec -T -w "$ROOT" dev sh "$ROOT/docker/dev-setup.sh" >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+    if [ -f "$ROOT/docker/dev-setup.sh" ]; then
+      container=$(dc ps -q dev) || return 1
+      [ -n "$container" ] || { echo 'seoul-dev: dev container is not running' >&2; return 1; }
+      ready=$state/$project.ready
+      expected="$digest $container"
+      if [ "$(cat "$ready" 2>/dev/null || :)" != "$expected" ]; then
+        dc exec -T -w "$ROOT" dev sh "$ROOT/docker/dev-setup.sh" >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+        printf '%s\n' "$expected" >"$ready"
+      fi
     fi
-    touch "$state/$project-$digest.ready"
 }
 [ "$#" -eq 0 ] || shift
 case "$action" in

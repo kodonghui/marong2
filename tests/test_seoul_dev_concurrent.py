@@ -19,6 +19,8 @@ class ConcurrentRunsTest(unittest.TestCase):
             shutil.copy2(SOURCE/'dev', work/'dev')
             shutil.copy2(SOURCE/'dev-host-mounts', work/'dev-host-mounts')
             (work/'Dockerfile.dev').write_text('FROM fixture\n')
+            (work/'docker').mkdir()
+            (work/'docker/dev.Dockerfile').write_text('FROM fixture\n')
             (work/'compose.dev.yaml').write_text('services: {}\n')
             (work/'dev-network').write_text('print("10.213.0.0/26")\n')
             (work/'dev-mount-guard').write_text('raise SystemExit(99)\n')
@@ -32,6 +34,8 @@ case "$1 $2" in
   "inspect "*) case "$*" in *Config.Image*) echo "$SEOUL_DEV_IMAGE true" ;; *) echo HASH ;; esac ;;
   "compose "*) case " $* " in
       *" config --hash dev "*) echo 'dev HASH' ;;
+      *" config --volumes "*) : ;;
+      *" ps -q dev "*) echo container-id ;;
       *" exec "*" one "*) touch "$FAKE_FIRST"; sleep 4 ;;
       *" exec "*" two "*) test ! -f "$FAKE_FIRST_DONE"; touch "$FAKE_SECOND" ;;
       *) exit 97 ;;
