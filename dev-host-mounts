@@ -11,7 +11,12 @@ def main():
     if len(sys.argv) != 3 or not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', sys.argv[2]):
         raise ValueError('invalid worktree or project')
     root = Path(sys.argv[1]).resolve(strict=True)
-    state = Path.home() / '.local/state/seoul-dev/mounts'
+    state_root = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
+    if not state_root.is_absolute():
+        raise ValueError('state path must be absolute')
+    state = (state_root / 'seoul-dev/mounts').resolve()
+    if state == root or root in state.parents:
+        raise ValueError('state path must be outside the worktree')
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     volumes = []
     directories = ('.claude', '.codex')
@@ -33,6 +38,8 @@ def main():
                 if any((Path(folder) / child).is_symlink() for child in dirs + files):
                     raise ValueError('host execution setting contains a symlink: ' + name)
         if path.exists():
+            if path.resolve(strict=True) != path or not (path.is_file() or path.is_dir()):
+                raise ValueError('host execution setting is not a regular workspace path: ' + name)
             volumes.append({'type': 'bind', 'source': str(path), 'target': str(path),
                             'read_only': True, 'bind': {'create_host_path': False}})
     value = json.dumps({'services': {'dev': {'volumes': volumes}}}, sort_keys=True) + '\n'

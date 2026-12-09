@@ -1,0 +1,87 @@
+#!/usr/bin/env -S python3 -I
+"""Stop only an idle matching dev container and verify protected bind mounts."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+NAMES = ('.claude', '.codex', '.mcp.json', '.envrc', '.vscode', '.githooks')
+def run(*args):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=90).stdout
+
+def inspect(ids):
+    return json.loads(run('docker', 'inspect', *ids)) if ids else []
+
+def stop(root, project):
+    ids = run('docker', 'ps', '-q').splitlines()
+    for obj in inspect(ids):
+        mounts = obj.get('Mounts') or []
+        def overlaps(m):
+            if m.get('Type') != 'bind' or not m.get('RW') or not m.get('Source'):
+                return False
+            source = Path(os.path.realpath(m['Source']))
+            return source == root or source in root.parents or root in source.parents
+        shares = any(overlaps(m) for m in mounts)
+        if not shares:
+            continue
+        labels = (obj.get('Config') or {}).get('Labels') or {}
+        if (labels.get('com.corthex.seoul-dev') != '1' or labels.get('com.corthex.worktree') != str(root)
+            or labels.get('com.docker.compose.project') != project or labels.get('com.docker.compose.service') != 'dev'):
+            raise RuntimeError('workspace is mounted by another running container; deferred')
+        lines = run('docker', 'top', obj['Id'], '-eo', 'pid,args').splitlines()[1:]
+        for line in lines:
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2:
+                raise RuntimeError('unrecognized process listing; deferred')
+            line = parts[1]
+            if line == 'sleep infinity' or (line.startswith('/sbin/docker-init -- ') and line.endswith('sleep infinity')):
+                continue
+            raise RuntimeError('dev container has active processes; deferred')
+        run('docker', 'stop', '--time', '10', obj['Id'])
+        if inspect([obj['Id']])[0]['State']['Running']:
+            raise RuntimeError('dev container still running')
+
+def verify(root, project, override):
+    data = json.loads(Path(override).read_text())
+    values = data['services']['dev']['volumes']
+    expected = {}
+    for item in values:
+        source = Path(item['source'])
+        if source.parent != root or source.name not in NAMES or str(source) != item['target'] or not item['read_only']:
+            raise RuntimeError('invalid protected path')
+        if source.is_symlink() or source.resolve(strict=True) != source or not (stat.S_ISREG(source.stat().st_mode) or stat.S_ISDIR(source.stat().st_mode)):
+            raise RuntimeError('protected path changed or is not a regular file or directory')
+        if source.is_dir():
+            for folder, dirs, files in os.walk(source, followlinks=False, onerror=lambda e: (_ for _ in ()).throw(e)):
+                if any((Path(folder) / child).is_symlink() for child in dirs + files):
+                    raise RuntimeError('protected path contains a symlink')
+        expected[str(source)] = str(source)
+    ids = run('docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project='+project,
+              '--filter', 'label=com.docker.compose.service=dev').splitlines()
+    if len(ids) != 1:
+        raise RuntimeError('expected exactly one dev container')
+    obj = inspect(ids)[0]
+    labels = (obj.get('Config') or {}).get('Labels') or {}
+    if obj['State']['Running'] or labels.get('com.corthex.worktree') != str(root) or labels.get('com.corthex.seoul-dev') != '1':
+        raise RuntimeError('created dev container is running or unverified')
+    mounts = obj.get('Mounts') or []
+    for target, source in expected.items():
+        found = [m for m in mounts if m.get('Destination') == target]
+        if len(found) != 1 or found[0].get('Type') != 'bind' or found[0].get('RW') or found[0].get('Source') != source:
+            raise RuntimeError('protected mount differs from inspected workspace path')
+    for item in mounts:
+        if item.get('Destination') in [str(root / name) for name in NAMES] and item['Destination'] not in expected:
+            raise RuntimeError('unexpected protected mount')
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) not in (4, 5) or sys.argv[1] not in ('stop','verify'):
+            raise ValueError('usage: dev-mount-guard stop ROOT PROJECT | verify ROOT PROJECT OVERRIDE')
+        root = Path(sys.argv[2]).resolve(strict=True)
+        if sys.argv[1]=='stop' and len(sys.argv)==4: stop(root,sys.argv[3])
+        elif sys.argv[1]=='verify' and len(sys.argv)==5: verify(root,sys.argv[3],sys.argv[4])
+        else: raise ValueError('invalid arguments')
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as e:
+        print('seoul-dev mount guard:',str(e),file=sys.stderr);sys.exit(1)

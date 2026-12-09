@@ -19,13 +19,20 @@ digest=$(cd "$ROOT" && { sha256sum Dockerfile.dev; for f in docker/dev-setup.sh 
 SEOUL_DEV_IMAGE=seoul-dev/$repo:$digest
 export SEOUL_DEV_WORKTREE SEOUL_DEV_GIT_COMMON SEOUL_DEV_IMAGE
 state=${XDG_STATE_HOME:-$HOME/.local/state}/seoul-dev
+case "$state" in /*) ;; *) echo 'seoul-dev: state path must be absolute' >&2; exit 1;; esac
+state=$(realpath -m -- "$state")
+case "$state/" in "$ROOT/"*) echo 'seoul-dev: state path must be outside the worktree' >&2; exit 1;; esac
 network_state=$HOME/.local/state/seoul-dev
 mkdir -p "$state" "$network_state"
 log=$state/$project.log
 host_override=
-if [ "${1:-help}" != down ]; then
-    host_override=$(python3 -I "$ROOT/dev-host-mounts" "$ROOT" "$project")
-fi
+action=${1:-help}
+case "$action" in
+  up|setup|run|test|down|db)
+    exec 9>"$state/$project.lock"
+    flock -w 900 9 || { echo "seoul-dev: project lock timed out (log: $log)" >&2; exit 1; }
+    ;;
+esac
 select_network() {
     SEOUL_DEV_SUBNET=$(python3 -I "$ROOT/dev-network" "$project") || return
     export SEOUL_DEV_SUBNET
@@ -88,23 +95,26 @@ up() {
     if [ "$build_needed" -eq 1 ]; then
         dc build dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
     fi
+    python3 -I "$ROOT/dev-mount-guard" stop "$ROOT" "$project" || return 1
+    host_override=$(python3 -I "$ROOT/dev-host-mounts" "$ROOT" "$project") || return 1
     result=0
     network_dc create --no-build --pull never dev >>"$log" 2>&1 || result=$?
     [ "$result" -ne 3 ] || return 0
     [ "$result" -eq 0 ] || { tail -n 20 "$log" >&2; return "$result"; }
+    if ! python3 -I "$ROOT/dev-mount-guard" verify "$ROOT" "$project" "$host_override"; then
+        dc rm -s -f dev >>"$log" 2>&1 || echo 'seoul-dev: failed to remove unverified container' >&2
+        return 1
+    fi
     dc up -d --wait --no-build --pull never dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
 }
 setup() {
-    exec 9>"$state/$project.lock"
-    flock -w 900 9 || { echo "seoul-dev: setup timed out (log: $log)" >&2; return 1; }
     up
     if [ -f "$ROOT/docker/dev-setup.sh" ] && [ ! -f "$state/$project-$digest.ready" ]; then
       dc exec -T -w "$ROOT" dev sh "$ROOT/docker/dev-setup.sh" >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
     fi
     touch "$state/$project-$digest.ready"
-    flock -u 9
 }
-action=${1:-help}; [ "$#" -eq 0 ] || shift
+[ "$#" -eq 0 ] || shift
 case "$action" in
   up) up ;;
   setup) setup ;;
