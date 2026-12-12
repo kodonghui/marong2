@@ -1,0 +1,61 @@
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    image: ${SEOUL_DEV_IMAGE:?run through ./dev}
+    pull_policy: build
+    command: ["sleep", "infinity"]
+    init: true
+    working_dir: ${SEOUL_DEV_WORKTREE:?run through ./dev}
+    volumes:
+      - ${SEOUL_DEV_WORKTREE}:${SEOUL_DEV_WORKTREE}
+      - ${SEOUL_DEV_GIT_COMMON}:${SEOUL_DEV_GIT_COMMON}:ro
+      - ${SEOUL_DEV_WORKTREE}/.git:${SEOUL_DEV_WORKTREE}/.git:ro
+      - seoul-cache-npm:/root/.npm
+      - seoul-cache-pnpm:/root/.local/share/pnpm/store
+      - seoul-cache-uv:/root/.cache/uv
+      - seoul-cache-gradle:/root/.gradle
+      - seoul-cache-cargo:/usr/local/cargo/registry
+    environment:
+      # These select the dedicated test DB; they do not set the host Compose project name.
+      COMPOSE_PROJECT_NAME: seoul_dev
+      MARONG_TEST_DB_PORT: "35401"
+      MARONG_TEST_DB_HOST: db
+      PIP_CACHE_DIR: /root/.cache/uv/pip
+    labels:
+      com.corthex.seoul-dev: "1"
+      com.corthex.worktree: ${SEOUL_DEV_WORKTREE}
+  db:
+    profiles: ["db"]
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+    command: ["postgres", "-p", "35401", "-c", "cluster_name=marong_test_seoul_dev"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 35401 -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_DB: app_test
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    labels:
+      com.corthex.seoul-dev: "1"
+      com.corthex.worktree: ${SEOUL_DEV_WORKTREE}
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${SEOUL_DEV_SUBNET:?run through ./dev}
+volumes:
+  db-data:
+    labels:
+      com.corthex.seoul-dev: "1"
+      com.corthex.ephemeral: "1"
+      com.corthex.worktree: ${SEOUL_DEV_WORKTREE}
+  seoul-cache-npm: {external: true}
+  seoul-cache-pnpm: {external: true}
+  seoul-cache-uv: {external: true}
+  seoul-cache-gradle: {external: true}
+  seoul-cache-cargo: {external: true}

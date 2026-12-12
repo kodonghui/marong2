@@ -1,0 +1,59 @@
+#!/usr/bin/env -S python3 -I
+"""Choose a non-overlapping /26 for a Compose project; never create networks."""
+import hashlib
+import ipaddress
+import json
+import subprocess
+import sys
+import time
+
+POOL = ipaddress.ip_network('10.213.0.0/16')
+TAILSCALE = ipaddress.ip_network('100.64.0.0/10')
+
+def output(*args):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30).stdout
+
+def choose(project):
+    for attempt in range(5):
+        ids = output('docker', 'network', 'ls', '-q').splitlines()
+        try:
+            networks = json.loads(output('docker', 'network', 'inspect', *ids)) if ids else []
+            break
+        except subprocess.CalledProcessError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1)
+    occupied = [TAILSCALE]
+    existing = None
+    for net in networks:
+        labels = net.get('Labels') or {}
+        configs = (net.get('IPAM') or {}).get('Config') or []
+        subnets = [ipaddress.ip_network(c['Subnet'], strict=False) for c in configs if c.get('Subnet') and ':' not in c['Subnet']]
+        if net.get('Name') == project + '_default':
+            if labels.get('com.docker.compose.project') != project or labels.get('com.docker.compose.network') != 'default' or len(subnets) != 1:
+                raise RuntimeError('existing default network does not belong to this Compose project')
+            existing = subnets[0]
+        occupied.extend(subnets)
+    if existing is not None:
+        return str(existing)
+    for route in json.loads(output('ip', '-j', '-4', 'route', 'show', 'table', 'all')):
+        dest = route.get('dst')
+        if dest and dest != 'default':
+            occupied.append(ipaddress.ip_network(dest, strict=False))
+    count = 1024
+    start = int.from_bytes(hashlib.sha256(project.encode()).digest()[:8], 'big') % count
+    for offset in range(count):
+        slot = (start + offset) % count
+        subnet = ipaddress.ip_network((int(POOL.network_address) + slot * 64, 26))
+        if not any(subnet.overlaps(net) for net in occupied):
+            return str(subnet)
+    raise RuntimeError('no free /26 in 10.213.0.0/16')
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) != 2:
+            raise ValueError('usage: dev-network COMPOSE_PROJECT')
+        print(choose(sys.argv[1]))
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+        print('seoul-dev subnet: ' + str(exc), file=sys.stderr)
+        sys.exit(1)

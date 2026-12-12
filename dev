@@ -1,0 +1,164 @@
+#!/bin/sh
+# seoul-dev template version 1
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+SEOUL_DEV_WORKTREE=$ROOT
+SEOUL_DEV_GIT_COMMON=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)
+remote=$(git -C "$ROOT" config --get remote.origin.url || :)
+if [ -n "$remote" ]; then
+    repository=${remote##*/}; repository=${repository##*:}; repository=${repository%.git}
+else
+    repository=$(basename "$(dirname "$SEOUL_DEV_GIT_COMMON")")
+fi
+repo=$(printf '%s' "$repository" | tr '[:upper:]._' '[:lower:]--' | sed 's/[^a-z0-9-]/-/g; s/^[^a-z0-9]*//; s/-*$//')
+[ -n "$repo" ] || repo=project
+work=$(basename "$ROOT" | tr '[:upper:]._' '[:lower:]--' | sed 's/[^a-z0-9-]/-/g')
+pathhash=$(printf %s "$ROOT" | sha256sum | cut -c1-8)
+project=$(printf '%s-%s' "$repo" "$work" | cut -c1-54)-$pathhash
+digest=$(cd "$ROOT" && { sha256sum Dockerfile.dev; for f in docker/dev-setup.sh package-lock.json pnpm-lock.yaml yarn.lock uv.lock requirements.txt requirements-discord.txt tools/discord_voice/package-lock.json apps/android/package-lock.json Cargo.lock; do [ ! -f "$f" ] || sha256sum "$f"; done; } | sha256sum | cut -c1-12)
+SEOUL_DEV_IMAGE=seoul-dev/$repo:$digest
+export SEOUL_DEV_WORKTREE SEOUL_DEV_GIT_COMMON SEOUL_DEV_IMAGE
+state=${XDG_STATE_HOME:-$HOME/.local/state}/seoul-dev
+case "$state" in /*) ;; *) echo 'seoul-dev: state path must be absolute' >&2; exit 1;; esac
+state=$(realpath -m -- "$state")
+case "$state/" in "$ROOT/"*) echo 'seoul-dev: state path must be outside the worktree' >&2; exit 1;; esac
+network_state=$HOME/.local/state/seoul-dev
+mkdir -p "$state" "$network_state"
+log=$state/$project.log
+host_override=
+action=${1:-help}
+case "$action" in
+  up|setup|run|test|down|db)
+    exec 9>"$state/$project.lock"
+    flock -w 900 9 || { echo "seoul-dev: project lock timed out (log: $log)" >&2; exit 1; }
+    ;;
+esac
+select_network() {
+    SEOUL_DEV_SUBNET=$(python3 -I "$ROOT/dev-network" "$project") || return
+    export SEOUL_DEV_SUBNET
+}
+dc() {
+    select_network || return
+    if [ -n "$host_override" ]; then
+        docker compose -f "$ROOT/compose.dev.yaml" -f "$host_override" -p "$project" "$@"
+    else
+        docker compose -f "$ROOT/compose.dev.yaml" -p "$project" "$@"
+    fi
+}
+network_dc() {
+    exec 8>"$network_state/network.lock"
+    flock -w 900 8 || { echo 'seoul-dev: network allocation timed out' >&2; return 1; }
+    if { [ "${1:-}" = create ] || { [ "${1:-}" = --profile ] && [ "${3:-}" = create ]; }; } && docker network inspect "${project}_default" >/dev/null 2>&1; then
+        select_network || { flock -u 8; return 1; }
+        case "$SEOUL_DEV_SUBNET" in
+          10.213.*) ;;
+          *)
+            echo 'seoul-dev: legacy network needs ./dev down before starting or changing services' >&2
+            flock -u 8
+            return 1
+            ;;
+        esac
+    fi
+    attempt=0
+    while :; do
+        result=0
+        output=$(dc "$@" 2>&1) || result=$?
+        [ -z "$output" ] || printf '%s\n' "$output" >&2
+        if [ "$result" -eq 0 ] || [ "$attempt" -ge 4 ]; then break; fi
+        printf '%s\n' "$output" | grep -qiE 'pool overlaps|subnet.*overlap|overlapping.*address' || break
+        attempt=$((attempt + 1))
+        echo 'seoul-dev: subnet collision, retrying' >&2
+    done
+    flock -u 8
+    return "$result"
+}
+ensure_shared_caches() {
+    # Only the known external cache volumes used by this Compose project are provisioned.
+    caches=$(dc config --volumes) || { echo 'seoul-dev: cannot inspect cache configuration' >&2; return 1; }
+    for name in npm pnpm uv gradle cargo; do
+        cache=seoul-cache-$name
+        printf '%s\n' "$caches" | grep -Fxq "$cache" || continue
+        if ! docker volume inspect "$cache" >/dev/null 2>&1; then
+            security=$(docker info --format '{{json .SecurityOptions}}') || { echo 'seoul-dev: cannot inspect Docker security options' >&2; return 1; }
+            case "$security" in *'"name=rootless"'*) ;; *) echo 'seoul-dev: rootless Docker is required to create caches' >&2; return 1 ;; esac
+            docker volume create --label com.corthex.seoul-dev-cache=1 "$cache" >/dev/null || return 1
+        fi
+    done
+}
+reserve_mutation() {
+    exec 7>"$state/$project.activity.lock"
+    flock -n -x 7 || { echo "seoul-dev: active command; retry after it finishes" >&2; return 1; }
+}
+up() {
+    if ! docker image inspect "$SEOUL_DEV_IMAGE" >/dev/null 2>&1; then
+      free_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
+      if [ "$free_kb" -lt 41943040 ]; then echo "seoul-dev: less than 40 GiB free; refusing build" >&2; return 1; fi
+      build_needed=1
+    else
+      build_needed=0
+    fi
+    mem_kb=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
+    [ "${mem_kb:-0}" -ge 16777216 ] || echo 'seoul-dev: less than 16 GiB available memory' >&2
+    echo "seoul-dev: preparing $project (log: $log)" >&2
+    # Builds and image pulls never hold the shared network-allocation lock.
+    if [ "$build_needed" -eq 1 ]; then
+        dc build dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+    fi
+    # A matching running container needs no new bind mounts and can serve concurrent runs.
+    host_override=$(python3 -I "$ROOT/dev-host-mounts" "$ROOT" "$project") || return 1
+    ensure_shared_caches || return 1
+    current=$(docker inspect "${project}-dev-1" --format '{{.Config.Image}} {{.State.Running}}' 2>/dev/null || :)
+    current_hash=$(docker inspect "${project}-dev-1" --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' 2>/dev/null || :)
+    expected_hash=$(dc config --hash dev 2>/dev/null || :)
+    if [ "$current" = "$SEOUL_DEV_IMAGE true" ] && [ -n "$current_hash" ] && [ "$expected_hash" = "dev $current_hash" ]; then
+        return 0
+    fi
+    # Reserve recreation before checking the container. Concurrent executions
+    # hold a shared reservation before they release the project lock.
+    reserve_mutation || return 1
+    # Recheck after stopping: the first probe may have raced with container code.
+    python3 -I "$ROOT/dev-mount-guard" stop "$ROOT" "$project" || return 1
+    host_override=$(python3 -I "$ROOT/dev-host-mounts" "$ROOT" "$project") || return 1
+    result=0
+    network_dc create --no-build --pull never dev >>"$log" 2>&1 || result=$?
+    [ "$result" -eq 0 ] || { tail -n 20 "$log" >&2; return "$result"; }
+    if ! python3 -I "$ROOT/dev-mount-guard" verify "$ROOT" "$project" "$host_override"; then
+        dc rm -s -f dev >>"$log" 2>&1 || echo 'seoul-dev: failed to remove unverified container' >&2
+        return 1
+    fi
+    dc up -d --wait --no-build --pull never dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+    exec 7>&-
+}
+setup() {
+    up
+    if [ -f "$ROOT/docker/dev-setup.sh" ]; then
+      container=$(dc ps -q dev) || return 1
+      [ -n "$container" ] || { echo 'seoul-dev: dev container is not running' >&2; return 1; }
+      ready=$state/$project.ready
+      expected="$digest $container"
+      if [ "$(cat "$ready" 2>/dev/null || :)" != "$expected" ]; then
+        reserve_mutation || return 1
+        rm -f -- "$ready" || return 1
+        dc exec -T -w "$ROOT" dev sh "$ROOT/docker/dev-setup.sh" >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+        printf '%s\n' "$expected" >"$ready" || return 1
+        exec 7>&-
+      fi
+    fi
+}
+[ "$#" -eq 0 ] || shift
+allow_concurrent_execution() {
+    exec 7>"$state/$project.activity.lock"
+    flock -s 7
+    flock -u 9
+    exec 9>&-
+}
+case "$action" in
+  up) up ;;
+  setup) setup ;;
+  run) [ "$#" -gt 0 ] || { echo 'usage: ./dev run COMMAND [ARGS...]' >&2; exit 2; }; setup; allow_concurrent_execution; if [ -t 0 ] && [ -t 1 ]; then dc exec -w "$PWD" dev "$@"; else dc exec -T -w "$PWD" dev "$@"; fi ;;
+  down) network_dc --profile db down ;;
+  status) dc ps "$@" ;;
+  port) dc port "$@" ;;
+  db) sub=${1:-}; [ "$#" -eq 0 ] || shift; case "$sub" in up) dc --profile db pull --policy missing db && network_dc --profile db create --no-build --pull never db && dc --profile db up -d --wait --no-build --pull never db "$@";; down) dc --profile db stop db;; psql) flock -u 9; exec 9>&-; dc --profile db exec db psql "$@";; *) echo 'usage: ./dev db up|down|psql' >&2; exit 2;; esac ;;
+  *) echo 'usage: ./dev run|up|down|setup|status|port|db' >&2; exit 2 ;;
+esac

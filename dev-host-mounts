@@ -1,0 +1,60 @@
+#!/usr/bin/env -S python3 -I
+"""Generate a Compose override protecting existing host execution settings."""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+def main():
+    if len(sys.argv) != 3 or not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', sys.argv[2]):
+        raise ValueError('invalid worktree or project')
+    root = Path(sys.argv[1]).resolve(strict=True)
+    state_root = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
+    if not state_root.is_absolute():
+        raise ValueError('state path must be absolute')
+    state = (state_root / 'seoul-dev/mounts').resolve()
+    if state == root or root in state.parents:
+        raise ValueError('state path must be outside the worktree')
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    volumes = []
+    directories = ('.claude', '.codex')
+    optional = ('.mcp.json', '.envrc', '.vscode', '.githooks')
+    for name in directories + optional:
+        if (root / name).is_symlink():
+            raise ValueError('host execution setting is a symlink: ' + name)
+    for name in directories:
+        path = root / name
+        path.mkdir(mode=0o700, exist_ok=True)
+        if not path.is_dir():
+            raise ValueError('host execution setting is not a directory: ' + name)
+    def fail_walk(error):
+        raise error
+    for name in directories + optional:
+        path = root / name
+        if path.is_dir():
+            for folder, dirs, files in os.walk(path, followlinks=False, onerror=fail_walk):
+                if any((Path(folder) / child).is_symlink() for child in dirs + files):
+                    raise ValueError('host execution setting contains a symlink: ' + name)
+        if path.exists():
+            if path.resolve(strict=True) != path or not (path.is_file() or path.is_dir()):
+                raise ValueError('host execution setting is not a regular workspace path: ' + name)
+            volumes.append({'type': 'bind', 'source': str(path), 'target': str(path),
+                            'read_only': True, 'bind': {'create_host_path': False}})
+    value = json.dumps({'services': {'dev': {'volumes': volumes}}}, sort_keys=True) + '\n'
+    target = state / (sys.argv[2] + '.json')
+    if not target.exists() or target.read_text() != value:
+        fd, temp = tempfile.mkstemp(prefix='.mounts-', dir=state, text=True)
+        try:
+            with os.fdopen(fd, 'w') as f: f.write(value)
+            os.replace(temp, target)
+        finally:
+            if os.path.exists(temp): os.unlink(temp)
+    print(target)
+
+if __name__ == '__main__':
+    try: main()
+    except (OSError, ValueError) as e:
+        print('seoul-dev host protection:', str(e), file=sys.stderr)
+        sys.exit(1)
