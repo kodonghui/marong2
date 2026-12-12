@@ -35,7 +35,7 @@ case "$1 $2" in
       *" config --volumes "*) echo seoul-cache-npm ;;
       *" config --hash dev "*) echo 'dev HASH' ;;
       *" ps -q dev "*) echo container-id ;;
-      *" exec "*) echo setup >> "$FAKE_SETUPS" ;;
+      *" exec "*) echo setup >> "$FAKE_SETUPS"; test -z "$FAIL_SETUP" ;;
       *) exit 97 ;;
     esac ;;
   *) exit 96 ;;
@@ -47,7 +47,17 @@ esac
                 (work/'docker/dev.Dockerfile').write_text('FROM '+value+'\n')
                 p=subprocess.run(['./dev','setup'],cwd=work,env=env,capture_output=True,text=True,timeout=20)
                 self.assertEqual(p.returncode,0,p.stderr)
-            self.assertEqual((d/'setups').read_text().splitlines(),['setup']*3)
+            for value, env_override, expected_status in (
+                ("B", dict(env, FAIL_SETUP="1"), 1), ("A", env, 0),
+            ):
+                (work / "Dockerfile.dev").write_text(f"FROM {value}\n")
+                (work / "docker/dev.Dockerfile").write_text(f"FROM {value}\n")
+                proc = subprocess.run(
+                    ["./dev", "setup"], cwd=work, env=env_override,
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(proc.returncode, expected_status, proc.stderr)
+            self.assertEqual((d/'setups').read_text().splitlines(), ['setup'] * 5)
             lines=(d/'cache-log').read_text().splitlines()
             self.assertEqual(lines,['volume create --label com.corthex.seoul-dev-cache=1 seoul-cache-npm'])
             self.assertEqual(sorted(p.name for p in cache.iterdir()),['seoul-cache-npm'])

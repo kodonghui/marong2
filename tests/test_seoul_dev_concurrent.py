@@ -33,7 +33,7 @@ case "$1 $2" in
   "inspect --format") exit 98 ;;
   "inspect "*) case "$*" in *Config.Image*) echo "$SEOUL_DEV_IMAGE true" ;; *) echo HASH ;; esac ;;
   "compose "*) case " $* " in
-      *" config --hash dev "*) echo 'dev HASH' ;;
+      *" config --hash dev "*) echo "dev ${FAKE_CONFIG_HASH:-HASH}" ;;
       *" config --volumes "*) : ;;
       *" ps -q dev "*) echo container-id ;;
       *" exec "*" one "*) touch "$FAKE_FIRST"; sleep 4 ;;
@@ -56,6 +56,12 @@ case " $* " in *" exec "*" one "*) touch "$FAKE_FIRST_DONE" ;; esac
                 self.assertEqual(second.returncode,0,second.stderr)
                 self.assertTrue((d/'second').exists())
                 self.assertIsNone(first.poll(),'second run waited for the first')
+                changed = subprocess.run(
+                    ["./dev", "up"], cwd=work, env=dict(env, FAKE_CONFIG_HASH="CHANGED"),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(changed.returncode, 1, changed.stderr)
+                self.assertIn("active command; retry after it finishes", changed.stderr)
                 self.assertEqual(first.wait(timeout=10),0,first.stderr.read())
             finally:
                 if first.poll() is None:first.terminate();first.wait(timeout=5)

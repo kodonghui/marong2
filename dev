@@ -85,6 +85,10 @@ ensure_shared_caches() {
         fi
     done
 }
+reserve_mutation() {
+    exec 7>"$state/$project.activity.lock"
+    flock -n -x 7 || { echo "seoul-dev: active command; retry after it finishes" >&2; return 1; }
+}
 up() {
     if ! docker image inspect "$SEOUL_DEV_IMAGE" >/dev/null 2>&1; then
       free_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
@@ -109,6 +113,9 @@ up() {
     if [ "$current" = "$SEOUL_DEV_IMAGE true" ] && [ -n "$current_hash" ] && [ "$expected_hash" = "dev $current_hash" ]; then
         return 0
     fi
+    # Reserve recreation before checking the container. Concurrent executions
+    # hold a shared reservation before they release the project lock.
+    reserve_mutation || return 1
     # Recheck after stopping: the first probe may have raced with container code.
     python3 -I "$ROOT/dev-mount-guard" stop "$ROOT" "$project" || return 1
     host_override=$(python3 -I "$ROOT/dev-host-mounts" "$ROOT" "$project") || return 1
@@ -120,6 +127,7 @@ up() {
         return 1
     fi
     dc up -d --wait --no-build --pull never dev >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
+    exec 7>&-
 }
 setup() {
     up
@@ -129,16 +137,25 @@ setup() {
       ready=$state/$project.ready
       expected="$digest $container"
       if [ "$(cat "$ready" 2>/dev/null || :)" != "$expected" ]; then
+        reserve_mutation || return 1
+        rm -f -- "$ready" || return 1
         dc exec -T -w "$ROOT" dev sh "$ROOT/docker/dev-setup.sh" >>"$log" 2>&1 || { tail -n 20 "$log" >&2; return 1; }
-        printf '%s\n' "$expected" >"$ready"
+        printf '%s\n' "$expected" >"$ready" || return 1
+        exec 7>&-
       fi
     fi
 }
 [ "$#" -eq 0 ] || shift
+allow_concurrent_execution() {
+    exec 7>"$state/$project.activity.lock"
+    flock -s 7
+    flock -u 9
+    exec 9>&-
+}
 case "$action" in
   up) up ;;
   setup) setup ;;
-  run) [ "$#" -gt 0 ] || { echo 'usage: ./dev run COMMAND [ARGS...]' >&2; exit 2; }; setup; flock -u 9; exec 9>&-; if [ -t 0 ] && [ -t 1 ]; then dc exec -w "$PWD" dev "$@"; else dc exec -T -w "$PWD" dev "$@"; fi ;;
+  run) [ "$#" -gt 0 ] || { echo 'usage: ./dev run COMMAND [ARGS...]' >&2; exit 2; }; setup; allow_concurrent_execution; if [ -t 0 ] && [ -t 1 ]; then dc exec -w "$PWD" dev "$@"; else dc exec -T -w "$PWD" dev "$@"; fi ;;
   down) network_dc --profile db down ;;
   status) dc ps "$@" ;;
   port) dc port "$@" ;;
