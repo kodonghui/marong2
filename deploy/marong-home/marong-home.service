@@ -1,0 +1,18 @@
+[Unit]
+Description=Marong app start page and face images
+After=network-online.target
+[Service]
+User=marong
+Group=marong
+Environment=PYTHONPATH=/opt/marong-discord/vendor
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/marong/.venv/bin/python /opt/marong-home/server.py
+Restart=always
+RestartSec=3
+OOMScoreAdjust=-500
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target

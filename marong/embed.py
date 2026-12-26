@@ -4,14 +4,50 @@ fastembed(ONNX)가 처음 쓸 때 모델을 한 번 내려받아 EMBED_CACHE_DIR
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from inspect import signature
+from threading import Lock
 
 log = logging.getLogger("embed")
+_LOAD_LOCK = Lock()
+_BATCH_SIZE = 8
 
 # 모델 카드가 권하는 검색용 접두어: (질문에 붙일 것, 저장할 문장에 붙일 것)
 PREFIXES = {
     "google/embeddinggemma-300m": ("task: search result | query: ", "title: none | text: "),
     "intfloat/multilingual-e5-large": ("query: ", "passage: "),
 }
+
+
+@contextmanager
+def _without_prepacking():
+    """fastembed가 인자로 노출하지 않는 설정을 모델 생성 중에만 추가한다."""
+    try:
+        from fastembed.common.onnx_model import OnnxModel
+
+        original = vars(OnnxModel)["add_extra_session_options"]
+        params = signature(OnnxModel.add_extra_session_options).parameters
+        if (not isinstance(original, classmethod) or tuple(params) != ("session_options", "extra_options")
+                or any(p.kind != p.POSITIONAL_OR_KEYWORD for p in params.values())):
+            raise TypeError("unexpected add_extra_session_options signature")
+
+        @classmethod
+        def add_options(cls, session_options, extra_options):
+            original.__func__(cls, session_options, extra_options)
+            try:
+                session_options.add_session_config_entry("session.disable_prepacking", "1")
+            except Exception as exc:
+                log.warning("ONNX 사전 패킹을 끄지 못함 (%s)", type(exc).__name__)
+
+        OnnxModel.add_extra_session_options = add_options
+    except Exception as exc:
+        log.warning("fastembed 세션 설정 함수를 감쌀 수 없음 (%s)", type(exc).__name__)
+        yield
+        return
+    try:
+        yield
+    finally:
+        OnnxModel.add_extra_session_options = original
 
 
 class Embeddings:
@@ -50,8 +86,10 @@ class Embeddings:
     async def _load(self) -> None:
         def load():
             from fastembed import TextEmbedding  # 무거운 import 는 쓸 때만
-            m = TextEmbedding(model_name=self.model, cache_dir=self.cache_dir)
-            dim = len(next(iter(m.passage_embed([self._d + "준비"]))))
+            # 여러 인스턴스가 동시에 같은 클래스 메서드를 교체하지 않도록 한다.
+            with _LOAD_LOCK, _without_prepacking():
+                m = TextEmbedding(model_name=self.model, cache_dir=self.cache_dir, enable_cpu_mem_arena=False)
+            dim = len(next(iter(m.passage_embed([self._d + "준비"], batch_size=_BATCH_SIZE))))
             return m, dim
         try:
             self._m, self.dim = await asyncio.get_running_loop().run_in_executor(self._pool, load)
@@ -73,5 +111,5 @@ class Embeddings:
             return None
         m, prefix = self._m, self._d
         out = await asyncio.get_running_loop().run_in_executor(
-            self._pool, lambda: list(m.passage_embed([prefix + t for t in texts])))
+            self._pool, lambda: list(m.passage_embed([prefix + t for t in texts], batch_size=_BATCH_SIZE)))
         return [v.tolist() for v in out]
