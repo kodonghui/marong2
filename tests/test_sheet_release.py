@@ -56,6 +56,7 @@ class SheetReleaseTest(unittest.TestCase):
         self.url_file.write_text("SHEET_URL=https://script.google.com/macros/s/test/exec\n", encoding="utf-8")
         self.url_file.chmod(0o600)
         self.release.FILES = self.files
+        self.release.APP_ROOT = self.root / "app"
         self.release.EXPECTED = {name: digest(self.new) for name, _ in self.files}
         self.release.BASELINE = {"existing.py": digest(self.old), "created.py": None}
         self.release.DROPIN = self.dropin
@@ -86,17 +87,28 @@ class SheetReleaseTest(unittest.TestCase):
         self.assertEqual(production.EXPECTED,
                          {name: digest((ROOT / name).read_bytes()) for name, _ in production.FILES})
 
-    def test_import_uses_service_python_and_failure_names_rollback(self):
+    def test_import_uses_active_service_values_and_failure_names_rollback(self):
         production = load_script("sheet_release_import", ROOT / "deploy/release-20261229-sheet-in-app.py")
         service = (ROOT / "deploy/marong-app.service").read_text(encoding="utf-8")
         service_python = next(line.split("=", 1)[1].split()[0] for line in service.splitlines()
                               if line.startswith("ExecStart="))
-        expected = ["runuser", "-u", "marong", "--", "env", "PYTHONPATH=/opt/marong-app/vendor",
+        service_pythonpath = next(line.split("=", 2)[2] for line in service.splitlines()
+                                  if line.startswith("Environment=PYTHONPATH="))
+        expected = ["runuser", "-u", "marong", "--", "env", f"PYTHONPATH={service_pythonpath}",
                     service_python, "-c", "import run_app"]
-        with patch.object(production.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as called:
+        values = {"ExecStart": f"{{ path={service_python} ; argv[]={service_python} /opt/marong-app/run_app.py ; }}",
+                  "User": "marong", "Environment": f"SAFE=not-printed PYTHONPATH={service_pythonpath}"}
+
+        def run(command, **kwargs):
+            if command[:3] == ["systemctl", "show", "marong-app"]:
+                return SimpleNamespace(returncode=0, stdout=values[command[4]])
+            self.assertEqual(command, expected)
+            return SimpleNamespace(returncode=1, stdout="")
+
+        with patch.object(production.subprocess, "run", side_effect=run):
+            runtime = production.import_runtime()
             with self.assertRaisesRegex(SystemExit, "rollback-20261229-sheet-in-app.py"):
-                production.verify_server_import()
-        self.assertEqual(called.call_args.args[0], expected)
+                production.verify_server_import(Path("/staged/app"), runtime, rollback=True)
 
     def test_apply_and_rollback_in_temporary_tree(self):
         commands = []
@@ -108,12 +120,16 @@ class SheetReleaseTest(unittest.TestCase):
         with patch.dict(os.environ, {"MARONG_SHEET_FRIENDS": "7", "MARONG_SHEET_SINCE": "2026-12-26T15:40:08+09:00"}), \
              patch.object(self.release, "require_root"), \
              patch.object(self.release, "verify_server_import") as imported, \
+             patch.object(self.release, "import_runtime", return_value=("marong", "/python", "/vendor")), \
              patch.object(self.release.subprocess, "run", side_effect=run):
             self.release.apply(self.bundle)
         self.assertEqual(self.existing.read_bytes(), self.new)
         self.assertEqual(self.created.read_bytes(), self.new)
         self.assertIn("Environment=MARONG_SHEET=0", self.dropin.read_text(encoding="utf-8"))
-        imported.assert_called_once_with()
+        self.assertEqual(imported.call_count, 2)
+        self.assertNotEqual(imported.call_args_list[0].args[0], self.release.APP_ROOT)
+        self.assertEqual(imported.call_args_list[1].args[0], self.release.APP_ROOT)
+        self.assertEqual(imported.call_args_list[1].kwargs, {"rollback": True})
         self.assertTrue((self.backup / "state.json").is_file())
 
         with patch.object(self.rollback.os, "geteuid", return_value=0), \
