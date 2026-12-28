@@ -228,7 +228,7 @@ class SheetSyncNetworkTest(unittest.IsolatedAsyncioTestCase):
             return polls == 1, None
 
         async def fail(reason):
-            attempts.append(fake.value)
+            attempts.append((fake.value, reason))
             sync._failure_streak += 1
             return False
 
@@ -237,7 +237,7 @@ class SheetSyncNetworkTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(sheet_sync_module.clock, "monotonic", fake.monotonic):
             with self.assertRaises(asyncio.CancelledError):
                 await sync.run()
-        self.assertEqual(attempts, [60, 360, 960])
+        self.assertEqual(attempts, [(60, "start"), (360, "start"), (960, "start")])
         self.assertTrue(sync._pending_asked)
         await sync.close()
 
