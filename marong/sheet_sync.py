@@ -24,6 +24,7 @@ from psycopg.rows import dict_row
 
 from marong import report_tabs
 from marong.config import load_dotenv
+from marong.room_scope import writing_room
 
 
 GUIDE_TAB = "앱 읽는 법"
@@ -122,6 +123,19 @@ def message_ids(item: dict) -> list[int]:
 
 def missing_message_ids(sent: Iterable[int], existing: Iterable[int]) -> list[int]:
     return sorted(set(sent) - set(existing))
+
+
+def scoped_message_ids(connection, ids: Iterable[int], friend_ids: Iterable[int]) -> list[int]:
+    """Return old IDs that still belong to the configured app-owned rooms."""
+    ids = sorted(set(ids))
+    if not ids:
+        return []
+    rows = connection.execute(
+        "SELECT m.id FROM marong.messages m JOIN marong.rooms r ON r.room_key=m.room_key "
+        "WHERE m.id = ANY(%s) AND r.owner_friend_id = ANY(%s) AND " + writing_room("r"),
+        (ids, sorted(set(friend_ids))),
+    ).fetchall()
+    return sorted(row["id"] for row in rows)
 
 
 def empty_state(friend_ids: Iterable[int]) -> dict:
@@ -298,10 +312,7 @@ class SheetSync:
                     period_key = period.start.isoformat()
                     saved = state["periods"].get(period_key, {})
                     old_ids = saved.get("message_ids", [])
-                    existing = []
-                    if old_ids:
-                        existing = [row["id"] for row in connection.execute(
-                            "SELECT id FROM marong.messages WHERE id = ANY(%s)", (old_ids,)).fetchall()]
+                    existing = scoped_message_ids(connection, old_ids, self.config.friend_ids)
                     missing = missing_message_ids(old_ids, existing)
                     if missing:
                         raise StateError(f"missing_rows:{len(missing)}")
@@ -330,8 +341,9 @@ class SheetSync:
 
     async def _post(self, payload: dict, timeout: float):
         client = await self._ensure_client()
-        return await client.post(self.config.url, content=json.dumps(payload, ensure_ascii=False).encode(),
-                                 headers={"Content-Type": "application/json"}, timeout=timeout)
+        async with asyncio.timeout(timeout):
+            return await client.post(self.config.url, content=json.dumps(payload, ensure_ascii=False).encode(),
+                                     headers={"Content-Type": "application/json"}, timeout=None)
 
     @staticmethod
     def _answer(response: httpx.Response) -> tuple[dict | None, str | None]:

@@ -2,8 +2,10 @@
 
 import asyncio
 from datetime import datetime
+import gc
 import logging
 from pathlib import Path
+import psycopg
 import sys
 import tempfile
 import time
@@ -18,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 from marong.sheet_sync import (GUIDE_TAB, SheetConfig, SheetSync, Snapshot, StateError, changed_tabs,
                                dry_run_lines, ended_period_due, failure_delay, load_state, message_ids, missing_message_ids,
                                period_for, periods_since, poll_failure_delay, rename_tabs, save_state,
-                               sheet_tab_name, validate_app_tabs)
+                               scoped_message_ids, sheet_tab_name, validate_app_tabs)
 from marong.work_loops import LOCKS, run_locked
 from pg import TestDB
 
@@ -246,6 +248,33 @@ class SheetSyncNetworkTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SheetSyncIntegrationTest(unittest.TestCase):
+    def test_tc794_deleted_or_moved_rows_block_but_forgotten_rows_do_not(self):
+        database = TestDB()
+        try:
+            friend = database.admin("INSERT INTO marong.friends(name) VALUES ('시험 친구') RETURNING id")[0][0]
+            database.admin("ALTER TABLE marong.rooms ADD COLUMN owner_friend_id bigint REFERENCES marong.friends(id)")
+            database.admin(
+                "INSERT INTO marong.rooms(room_key,owner_friend_id) VALUES "
+                "('app:kept',%s),('app:moved',%s),('legacy:excluded',%s)",
+                (friend, friend, friend),
+            )
+            kept, moved, excluded = [row[0] for row in database.admin(
+                "INSERT INTO marong.messages(room_key,role,content) VALUES "
+                "('app:kept','user','지어낸 글'),('app:moved','user','지어낸 글'),"
+                "('legacy:excluded','user','지어낸 글') RETURNING id"
+            )]
+            with psycopg.connect(database.app_url, row_factory=psycopg.rows.dict_row) as connection:
+                self.assertEqual(scoped_message_ids(connection, [kept, moved, excluded], [friend]), [kept, moved])
+                # Forget markers do not remove the underlying selected-room row, so they are safe.
+                self.assertEqual(missing_message_ids([kept], scoped_message_ids(connection, [kept], [friend])), [])
+            database.admin("UPDATE marong.rooms SET owner_friend_id=NULL WHERE room_key='app:moved'")
+            database.admin("DELETE FROM marong.messages WHERE id=%s", (kept,))
+            with psycopg.connect(database.app_url, row_factory=psycopg.rows.dict_row) as connection:
+                existing = scoped_message_ids(connection, [kept, moved], [friend])
+            self.assertEqual(missing_message_ids([kept, moved], existing), [kept, moved])
+        finally:
+            database.close()
+
     def test_tc799_database_lock_allows_one_then_handoff(self):
         self.assertEqual(LOCKS["sheet"], 11)
         database = TestDB()
@@ -294,6 +323,32 @@ class SheetSyncIntegrationTest(unittest.TestCase):
                                       "SHEET_URL": "https://script.google.com/macros/s/x/exec",
                                       "MARONG_SHEET_FRIENDS": "7", "MARONG_SHEET_SINCE": "2026-12-26T15:40:08+09:00"})
         self.assertTrue(valid.enabled)
+
+    def test_tc803_fifty_monthly_snapshots_do_not_keep_ten_megabytes(self):
+        def rss_kib():
+            for line in Path("/proc/self/status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+            self.fail("VmRSS is unavailable")
+
+        def fixture_tabs():
+            return [
+                tab(GUIDE_TAB, [["안내"]]),
+                tab("앱 대화 2027-01", [[index, "지어낸 대화"] for index in range(1400)]),
+                tab("앱 임베딩 2027-01", [[index, "0.1, 0.2"] for index in range(1400)]),
+                tab("앱 들어간 기억 2027-01", [[index, "지어낸 기억"] for index in range(4195)]),
+            ]
+
+        _, hashes = changed_tabs(fixture_tabs(), {})
+        gc.collect()
+        before = rss_kib()
+        for _ in range(50):
+            selected, new_hashes = changed_tabs(fixture_tabs(), hashes)
+            self.assertEqual([item["name"] for item in selected], [GUIDE_TAB])
+            hashes = new_hashes
+        del selected, new_hashes
+        gc.collect()
+        self.assertLess(rss_kib() - before, 10 * 1024)
 
 
 if __name__ == "__main__":
