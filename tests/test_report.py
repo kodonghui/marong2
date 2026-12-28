@@ -115,6 +115,8 @@ def seed(db) -> dict:
     db.admin("INSERT INTO marong.rooms (room_key, is_channel) VALUES ('room-dm', true), ('room-group', false)")
     f_dong = one("INSERT INTO marong.friends (name) VALUES (%s)", ("동희",))
     f_hk = one("INSERT INTO marong.friends (name) VALUES (%s)", ("현경",))
+    db.admin("ALTER TABLE marong.rooms ADD COLUMN owner_friend_id bigint REFERENCES marong.friends(id)")
+    i = {"f_dong": f_dong, "f_hk": f_hk}
     db.admin("INSERT INTO marong.people (user_key, name, friend_id) VALUES ('u-dong', '동희', %s), ('u-hk', '현경', %s), "
              "('u-anon', NULL, NULL)", (f_dong, f_hk))
     # 친구·공유 탭(지금 기준): 동희가 말해 준 가까운 사이, 현경은 공유 끔, 민수는 동희와 같은 단체방(기간 밖 대화)
@@ -124,7 +126,6 @@ def seed(db) -> dict:
     f_ms = one("INSERT INTO marong.friends (name) VALUES (%s)", ("민수",))
     db.admin("INSERT INTO marong.people (user_key, name, friend_id) VALUES ('u-ms', '민수', %s)", (f_ms,))
     db.admin("INSERT INTO marong.rooms (room_key, is_channel) VALUES ('room-g2', false)")
-    i = {}
     i["x1"] = msg("room-g2", "u-ms", "user", "다들 주말에 뭐 해", "2026-09-01T10:00")
     i["x2"] = msg("room-g2", "u-dong", "user", "난 집에 있을 듯", "2026-09-01T10:01")
     # 대화로 한 요청(설정은 관리자만 정해서 남기기만 함): 친구 줄에 붙이고, 친구에 안 묶인 키는 따로 한 줄
@@ -185,6 +186,20 @@ def seed(db) -> dict:
     embed("summary", i["s_new"], "room-dm", "[0.5,0.5,0.5,0.5]", "2026-10-27T11:00:10")
     # 끝 시각은 빼고
     i["z1"] = msg("room-dm", "u-dong", "user", "끝 시각에 한 말", "2026-10-27T19:00")
+
+    # TC-790: 선택한 친구가 소유한 앱/Discord DM만 고르고, 옛 1:1·공유 방은 제외한다.
+    db.admin("INSERT INTO marong.rooms (room_key,is_channel,owner_friend_id) VALUES "
+             "('app:selected',true,%s),('discord-dm:selected',true,%s),('legacy-selected',true,%s),"
+             "('discord-dm:other',true,%s)", (f_hk, f_hk, f_hk, f_dong))
+    i["selected_user"] = msg("discord-dm:selected", "u-hk", "user", "선택한 방의 말", "2026-11-01T16:00")
+    i["outside_memory"] = msg("discord-dm:other", "u-dong", "user", "다른 방의 기억", "2026-11-01T16:01")
+    i["selected_reply"] = msg("discord-dm:selected", None, "assistant", "선택한 방의 답", "2026-11-01T16:02",
+                              i["selected_user"], {"memory": {"recall": "ok", "candidates": [
+                                  {"type": "message", "id": i["outside_memory"], "similarity": 0.9}],
+                                  "recalled": [{"type": "message", "id": i["outside_memory"], "similarity": 0.9}]}})
+    i["app_user"] = msg("app:selected", "u-hk", "user", "앱 방의 말", "2026-11-01T16:03")
+    i["legacy_user"] = msg("legacy-selected", "u-hk", "user", "옛 1대1 방의 말", "2026-11-01T16:04")
+    i["shared_user"] = msg("room-group", "u-hk", "user", "함께 쓰는 방의 말", "2026-11-01T16:05")
     return i
 
 
@@ -301,6 +316,26 @@ def check_tabs(report, db, i):
     ok(any(x.startswith("친구·공유: 기간과 상관없이 지금 기준 친구 3명") and "공유를 끈 친구" in x
            and "관리자만 정하고 친구 말로는 안 바뀌어요" in x for x in readme), "읽는 법에 친구·공유")
     return tabs
+
+
+def check_scoped_tabs(report, db, i):
+    """TC-790: friend/room scope, cross-room memory redaction, duplicate call-name guard."""
+    db.admin("INSERT INTO marong.friends (name) VALUES ('현경')")
+    with psycopg.connect(db.app_url, row_factory=dict_row) as connection:
+        connection.read_only = True
+        tabs, counts = report.build(connection, kst("2026-11-01T00:00"), kst("2026-11-02T00:00"), TZ,
+                                    now=kst("2026-11-02T00:30"), vectors=False,
+                                    friend_ids={i["f_hk"]}, include_friends=False)
+    by = {item["name"]: item for item in tabs}
+    ids = [row[0] for row in by["대화"]["rows"] if isinstance(row[0], int)]
+    ok(ids == [i["app_user"], i["selected_reply"], i["selected_user"]], f"선택한 앱 방만 포함: {ids}")
+    ok("친구·공유" not in by, "친구·공유 탭 제외")
+    memory = [row for row in by["들어간 기억"]["rows"] if row[0] == i["selected_reply"]]
+    ok(len(memory) == 1 and memory[0][10] == "(다른 방 기록)" and memory[0][13] == "(다른 방 기록)",
+       f"다른 방 기억 가림: {memory}")
+    ok(counts["selection"]["room_keys"] == ["app:selected", "discord-dm:selected"], counts["selection"])
+    ok(counts["calls_skipped_name"] is True, "같은 이름 친구가 둘이면 통화 제외")
+    ok(all(color in ("#fff2cc", "#e8f0fe") for color in by["대화"]["colors"]), "선택 친구 노랑, 마롱이 파랑")
 
 
 def check_xlsx(report, tabs, i, tmp):
@@ -538,6 +573,7 @@ def main():
     tabs = check_tabs(report, db, i)
     with tempfile.TemporaryDirectory(prefix="marong-report-", ignore_cleanup_errors=True) as tmp:
         check_xlsx(report, tabs, i, Path(tmp))
+    check_scoped_tabs(report, db, i)
     check_sheet(report, i)
     check_ask(report)
     check_moved(report, db)
