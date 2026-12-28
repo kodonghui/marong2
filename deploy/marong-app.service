@@ -17,7 +17,7 @@ Environment=MARONG_CHARACTER_DIR=/var/lib/marong-app
 Environment=MARONG_CALL_MEMORY=1
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=PYTHONPATH=/opt/marong-app/vendor
+Environment=PYTHONPATH=/opt/marong-app/vendor:/opt/marong-discord/vendor
 ExecStart=/opt/marong/.venv/bin/python /opt/marong-app/run_app.py
 Restart=on-failure
 RestartSec=15s

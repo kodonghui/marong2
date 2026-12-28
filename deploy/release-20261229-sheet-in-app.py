@@ -19,10 +19,13 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+from contextlib import contextmanager
 
 
 RELEASE = "20261229-sheet-in-app"
@@ -222,14 +225,52 @@ def db_backup(bundle):
     print("db_backup=ok path=" + str(target))
 
 
-def verify_server_import():
+def unit_value(property_name):
     result = subprocess.run(
-        ["runuser", "-u", "marong", "--", "env", "PYTHONPATH=/opt/marong-app/vendor",
-         "/opt/marong/.venv/bin/python", "-c", "import run_app"],
-        cwd=APP_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ["systemctl", "show", "marong-app", "-p", property_name, "--value"],
+        capture_output=True, text=True,
     )
     if result.returncode:
-        fail("server Python could not import run_app; run rollback-20261229-sheet-in-app.py")
+        fail("could not read the active marong-app unit")
+    return result.stdout.strip()
+
+
+def import_runtime():
+    match = re.search(r"(?:^|[ {;])path=([^ ;}]+)", unit_value("ExecStart"))
+    user = unit_value("User")
+    try:
+        environment = shlex.split(unit_value("Environment"))
+    except ValueError:
+        fail("could not parse the active marong-app environment")
+    pythonpaths = [value.split("=", 1)[1] for value in environment if value.startswith("PYTHONPATH=")]
+    if match is None or not user or len(pythonpaths) != 1:
+        fail("active marong-app import settings are incomplete")
+    return user, match.group(1), pythonpaths[0]
+
+
+def verify_server_import(root, runtime, *, rollback=False):
+    user, python, pythonpath = runtime
+    result = subprocess.run(
+        ["runuser", "-u", user, "--", "env", f"PYTHONPATH={pythonpath}",
+         python, "-c", "import run_app"],
+        cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode:
+        suffix = "; run rollback-20261229-sheet-in-app.py" if rollback else ""
+        target = "installed run_app" if rollback else "staged run_app"
+        fail("server Python could not import " + target + suffix)
+
+
+@contextmanager
+def staged_app(contents):
+    with tempfile.TemporaryDirectory(prefix=RELEASE + "-") as temporary:
+        os.chmod(temporary, 0o755)
+        root = Path(temporary) / "app"
+        shutil.copytree(APP_ROOT, root, symlinks=True,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        for source, target in FILES:
+            put(root / target.relative_to(APP_ROOT), contents[source])
+        yield root
 
 
 def apply(bundle):
@@ -238,6 +279,9 @@ def apply(bundle):
     require_baseline()
     validate_url_file()
     friends, since = deployment_config()
+    runtime = import_runtime()
+    with staged_app(contents) as staged:
+        verify_server_import(staged, runtime)
     folder = make_backup()
     subprocess.run(["systemctl", "disable", "--now", "marong-sheet.timer", "marong-sheet-ask.timer"],
                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -247,7 +291,7 @@ def apply(bundle):
             path.rename(folder / (name + ".retired"))
     for source, target in FILES:
         put(target, contents[source])
-    verify_server_import()
+    verify_server_import(APP_ROOT, runtime, rollback=True)
     dropin = ("[Service]\nEnvironmentFile=-/etc/marong-app/sheet-url.conf\n"
               "Environment=MARONG_SHEET=0\n"
               f'Environment="MARONG_SHEET_FRIENDS={friends}"\n'
