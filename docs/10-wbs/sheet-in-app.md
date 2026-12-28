@@ -283,8 +283,8 @@ flowchart TD
 
 | TASK | 상태 | 커밋 | 확인한 것 |
 | --- | --- | --- | --- |
-| TASK-620 | 완료 | 이 작업의 첫 구현 커밋 | TC-790·TC-802: `tests/test_report.py` 108개 검사 통과, 새 모듈에서 `openpyxl` 미사용 |
-| TASK-621 | 시작 전 | | |
+| TASK-620 | 완료 | `d04d0c9` | TC-790·TC-802: `tests/test_report.py` 108개 검사 통과, 새 모듈에서 `openpyxl` 미사용 |
+| TASK-621 | 완료 | 이 작업의 두 번째 구현 커밋 | TC-791~795: `tests/test_sheet_sync.py` 5개 테스트 통과 |
 | TASK-622 | 시작 전 | | |
 | TASK-623 | 시작 전 | | |
 | TASK-624 | 시작 전 | | |
