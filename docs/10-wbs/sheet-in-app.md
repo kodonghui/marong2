@@ -285,7 +285,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | TASK-620 | 완료 | `d04d0c9` | TC-790·TC-802: `tests/test_report.py` 108개 검사 통과, 새 모듈에서 `openpyxl` 미사용 |
 | TASK-621 | 완료 | `b2c65ae` | TC-791~795: `tests/test_sheet_sync.py` 5개 테스트 통과 |
-| TASK-622 | 완료 | 이 작업의 세 번째 구현 커밋 | TC-796~801: 가짜 웹 앱·DB 잠금·설정·취소 테스트 통과, `test_unified_entry.py` 8개 테스트 통과 |
-| TASK-623 | 시작 전 | | |
+| TASK-622 | 완료 | `8a4b45b` | TC-796~801: 가짜 웹 앱·DB 잠금·설정·취소 테스트 통과, `test_unified_entry.py` 8개 테스트 통과 |
+| TASK-623 | 완료 | 이 작업의 네 번째 구현 커밋 | TC-797: 출력에 기간·탭별 행 수·크기·최소/최대 메시지 번호만 있음을 확인 |
 | TASK-624 | 시작 전 | | |
 | TASK-625 | 시작 전 | | |

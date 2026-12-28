@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from marong.sheet_sync import (GUIDE_TAB, SheetConfig, SheetSync, Snapshot, StateError, changed_tabs,
-                               ended_period_due, failure_delay, load_state, message_ids, missing_message_ids,
+                               dry_run_lines, ended_period_due, failure_delay, load_state, message_ids, missing_message_ids,
                                period_for, periods_since, poll_failure_delay, rename_tabs, save_state,
                                sheet_tab_name, validate_app_tabs)
 from marong.work_loops import LOCKS, run_locked
@@ -100,6 +100,16 @@ class SheetSyncStateTest(unittest.TestCase):
         self.assertTrue(ended_period_due({}, ended, at("2027-01-01T00:01:00")))
         self.assertFalse(ended_period_due({"checked_day": "2027-01-01"}, ended, at("2027-01-02T03:59:59")))
         self.assertTrue(ended_period_due({"checked_day": "2027-01-01"}, ended, at("2027-01-02T04:00:00")))
+
+    def test_tc797_dry_run_contains_counts_and_ids_only(self):
+        period = periods_since(at("2026-12-26T15:40:08"), at("2026-12-27T00:00:00"))[0]
+        tabs = [tab(GUIDE_TAB, [["SECRET-CONTENT"]]),
+                tab("앱 대화 2026-12-26~", [[8, "SECRET-CONTENT"], [5, "PERSON-NAME"]])]
+        output = "\n".join(dry_run_lines(period, tabs))
+        self.assertIn("rows=2", output)
+        self.assertIn("min_message_id=5 max_message_id=8", output)
+        self.assertNotIn("SECRET-CONTENT", output)
+        self.assertNotIn("PERSON-NAME", output)
 
 
 class FakeSheetApp:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from marong import report_tabs
+from marong.config import load_dotenv
 
 
 GUIDE_TAB = "앱 읽는 법"
@@ -465,3 +467,55 @@ class SheetSync:
         if self._client is not None and self._owns_client:
             await self._client.aclose()
         self._executor.shutdown(wait=False, cancel_futures=True)
+
+
+def dry_run_lines(period: Period, tabs: list[dict]) -> list[str]:
+    lines = [f"period={period.label} start={period.start.isoformat()} end={period.end.isoformat()}"]
+    for item in tabs:
+        size = len(json.dumps(item, ensure_ascii=False, sort_keys=True).encode())
+        ids = message_ids(item)
+        suffix = f" min_message_id={min(ids)} max_message_id={max(ids)}" if ids else ""
+        lines.append(f"tab={item['name']} rows={len(item['rows'])} bytes={size}{suffix}")
+    return lines
+
+
+def dry_run(database_url: str, config: SheetConfig, now: datetime) -> list[str]:
+    if not config.enabled:
+        raise StateError(config.reason or "mode")
+    output = []
+    with psycopg.connect(database_url, row_factory=dict_row, connect_timeout=5,
+                         options="-c statement_timeout=5000") as connection:
+        connection.read_only = True
+        found = connection.execute("SELECT id FROM marong.friends WHERE id = ANY(%s)",
+                                   (list(config.friend_ids),)).fetchall()
+        if sorted(row["id"] for row in found) != list(config.friend_ids):
+            raise StateError("friends")
+        for period in periods_since(config.since, now):
+            tabs, _ = report_tabs.build(connection, period.start, min(period.end, now), now.tzinfo,
+                                         now=now, vectors=False, friend_ids=set(config.friend_ids),
+                                         include_friends=False)
+            output.extend(dry_run_lines(period, rename_tabs(tabs, period)))
+    return output
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="마롱이 앱 시트 동기화 점검")
+    parser.add_argument("--dry-run", action="store_true", help="DB를 읽어 개수만 표시하고 웹 요청은 보내지 않음")
+    args = parser.parse_args(argv)
+    if not args.dry_run:
+        parser.error("--dry-run만 지원합니다")
+    load_dotenv()
+    config = SheetConfig.from_env()
+    try:
+        lines = dry_run(os.getenv("DATABASE_URL") or "postgresql:///marong", config,
+                        datetime.now(ZoneInfo(os.getenv("TIMEZONE") or "Asia/Seoul")))
+    except StateError as exc:
+        print(f"sheet_off reason={exc}")
+        return 1
+    for line in lines:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
