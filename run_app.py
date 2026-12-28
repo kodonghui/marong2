@@ -43,6 +43,7 @@ from marong.pet.settings import PriceBook
 from marong.pet_app_settings import PetAppSettings
 from marong.scene_picture import ScenePictures
 from marong.scene_worker import SceneWorker
+from marong.sheet_sync import SheetSync
 from marong.store import Store
 from marong.topics import Topics
 from marong.unified_delivery import AppProactive, AppReminders, UnifiedDelivery
@@ -147,7 +148,7 @@ async def serve(settings, credentials, options, secret, authentication, home, st
     memory_enabled = home == "app" and os.getenv("MARONG_DISCORD_MEMORY_WORKER") == "1"
     memory_store = Store(settings.database_url, call_bridge=True) if memory_enabled else None
     tasks = []
-    google = google_web = chat = diary_models = character_http = None
+    google = google_web = chat = diary_models = character_http = sheet = None
     fcm = options["fcm"]
     try:
         await store.open(wait=True)
@@ -248,6 +249,9 @@ async def serve(settings, credentials, options, secret, authentication, home, st
             topics = candidate if candidate.on else None
         await chat.serve()
         if home == "app":
+            sheet = SheetSync(settings.database_url)
+            if sheet.enabled:
+                jobs["sheet"] = sheet.run
             if not pet_settings.default_wear or not pet_settings.decor:
                 jobs['default_wear_drain'] = lambda: drain_default_wear_loop(store)
             reactions = (DecorReactions(store, chat.characters.media, chat.usage, chat.decor.catalog, scenes,
@@ -301,6 +305,8 @@ async def serve(settings, credentials, options, secret, authentication, home, st
             await diary_models.close()
         if character_http:
             await character_http.close()
+        if sheet:
+            await sheet.close()
         if memory_store:
             await memory_store.close()
         await store.close()

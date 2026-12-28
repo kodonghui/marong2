@@ -1,18 +1,26 @@
 """TC-791~795: sheet period, state, change, and safety rules."""
 
+import asyncio
 from datetime import datetime
+import logging
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from zoneinfo import ZoneInfo
+
+from aiohttp import web
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from marong.sheet_sync import (GUIDE_TAB, StateError, changed_tabs, ended_period_due, load_state,
-                               message_ids, missing_message_ids, period_for, periods_since, rename_tabs,
-                               save_state, sheet_tab_name, validate_app_tabs)
+from marong.sheet_sync import (GUIDE_TAB, SheetConfig, SheetSync, Snapshot, StateError, changed_tabs,
+                               ended_period_due, failure_delay, load_state, message_ids, missing_message_ids,
+                               period_for, periods_since, poll_failure_delay, rename_tabs, save_state,
+                               sheet_tab_name, validate_app_tabs)
+from marong.work_loops import LOCKS, run_locked
+from pg import TestDB
 
 
 TZ = ZoneInfo("Asia/Seoul")
@@ -92,6 +100,190 @@ class SheetSyncStateTest(unittest.TestCase):
         self.assertTrue(ended_period_due({}, ended, at("2027-01-01T00:01:00")))
         self.assertFalse(ended_period_due({"checked_day": "2027-01-01"}, ended, at("2027-01-02T03:59:59")))
         self.assertTrue(ended_period_due({"checked_day": "2027-01-01"}, ended, at("2027-01-02T04:00:00")))
+
+
+class FakeSheetApp:
+    def __init__(self):
+        self.tabs = {name: b"unchanged-" + name.encode() for name in
+                     ("읽는 법", "대화", "새로고침", "임베딩", "들어간 기억", "요약·메모", "친구·공유", "통화 세션")}
+        self.posts = []
+        self.asked = 0
+        self.fail_uploads = 0
+        self.delay = 0
+        self.runner = None
+
+    async def start(self):
+        app = web.Application()
+        app.router.add_post("/exec", self.post)
+        app.router.add_get("/result", self.result)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        return f"http://127.0.0.1:{port}/exec"
+
+    async def close(self):
+        await self.runner.cleanup()
+
+    async def post(self, request):
+        payload = await request.json()
+        self.posts.append(payload)
+        return web.Response(status=302, headers={"Location": "/result"})
+
+    async def result(self, request):
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        payload = self.posts[-1]
+        if payload.get("poll"):
+            asked, self.asked = self.asked, 0
+            return web.json_response({"ok": True, "asked": asked})
+        for index, item in enumerate(payload["tabs"]):
+            self.tabs[item["name"]] = json_bytes(item)
+            if self.fail_uploads and index == 0:
+                self.fail_uploads -= 1
+                return web.Response(status=500)
+        return web.json_response({"ok": True, "tabs": len(payload["tabs"])})
+
+
+def json_bytes(value):
+    import json
+    return json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
+
+
+class SheetSyncNetworkTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.server = FakeSheetApp()
+        self.url = await self.server.start()
+        self.temp = tempfile.TemporaryDirectory()
+
+    async def asyncTearDown(self):
+        await self.server.close()
+        self.temp.cleanup()
+
+    def config(self, mode="1"):
+        return SheetConfig(mode, self.url, (7,), at("2026-12-26T15:40:08"),
+                           Path(self.temp.name) / "sheet-sync.json")
+
+    def snapshot(self, text="=지어낸 말"):
+        state = {"version": 1, "friend_ids": [7], "tab_periods": {}, "periods": {}}
+        tabs = [tab(GUIDE_TAB, [["안내"]]), tab("앱 대화 2026-12-26~", [[1, text]])]
+        return Snapshot(tabs, state, 2)
+
+    async def test_tc796_asked_is_held_until_upload_succeeds_and_guide_does_not_poll(self):
+        self.server.asked = 123
+        sync = SheetSync("unused", self.config(), snapshot_builder=lambda now, force: self.snapshot())
+        asked, error = await sync.poll()
+        self.assertTrue(asked)
+        self.assertIsNone(error)
+        sync._pending_asked = True
+        self.server.fail_uploads = 2
+        self.assertFalse(await sync.sync_once("asked"))
+        self.assertTrue(sync._pending_asked)
+        self.assertTrue(await sync.sync_once("asked"))
+        self.assertFalse(sync._pending_asked)
+        await sync.close()
+
+        before = len(self.server.posts)
+        guide = SheetSync("unused", self.config("guide"), snapshot_builder=lambda now, force: self.snapshot())
+        self.assertEqual(await guide.poll(), (False, None))
+        self.assertEqual(len(self.server.posts), before)
+        await guide.close()
+
+    async def test_tc797_backoff_and_logs_do_not_expose_payload_or_url(self):
+        self.assertEqual([failure_delay(i) for i in range(1, 6)], [300, 600, 1200, 1800, 1800])
+        self.assertEqual([poll_failure_delay(i) for i in range(1, 6)], [60, 120, 240, 300, 300])
+        sync = SheetSync("unused", self.config(), snapshot_builder=lambda now, force: self.snapshot("SECRET-CONTENT"))
+        self.server.fail_uploads = 2
+        with self.assertLogs("marong.sheet_sync", logging.WARNING) as captured:
+            self.assertFalse(await sync.sync_once("timer"))
+        output = "\n".join(captured.output)
+        self.assertNotIn("SECRET-CONTENT", output)
+        self.assertNotIn(self.url, output)
+        await sync.close()
+
+    async def test_tc798_slow_work_does_not_block_loop_and_cancel_is_fast(self):
+        def slow_builder(now, force):
+            time.sleep(0.2)
+            return self.snapshot()
+
+        sync = SheetSync("unused", self.config(), snapshot_builder=slow_builder)
+        started = time.monotonic()
+        task = asyncio.create_task(sync.sync_once("timer"))
+        await asyncio.sleep(0.02)
+        self.assertLess(time.monotonic() - started, 0.1)
+        self.assertTrue(await task)
+        self.server.delay = 10
+        send = asyncio.create_task(sync.send(self.snapshot().tabs, at("2026-12-27T00:00:00")))
+        await asyncio.sleep(0.02)
+        send.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await send
+        closed = time.monotonic()
+        await sync.close()
+        self.assertLess(time.monotonic() - closed, 3)
+
+    async def test_tc801_redirect_retry_preserves_old_tabs_and_formula_text(self):
+        old = dict(self.server.tabs)
+        self.server.fail_uploads = 1
+        sync = SheetSync("unused", self.config(), snapshot_builder=lambda now, force: self.snapshot())
+        self.assertTrue(await sync.sync_once("start"))
+        self.assertEqual({name: self.server.tabs[name] for name in old}, old)
+        written = self.server.tabs["앱 대화 2026-12-26~"].decode()
+        self.assertIn("=지어낸 말", written)
+        self.assertEqual(len([post for post in self.server.posts if "tabs" in post]), 2)
+        await sync.close()
+
+
+class SheetSyncIntegrationTest(unittest.TestCase):
+    def test_tc799_database_lock_allows_one_then_handoff(self):
+        self.assertEqual(LOCKS["sheet"], 11)
+        database = TestDB()
+
+        async def scenario():
+            first_started = asyncio.Event()
+            release = asyncio.Event()
+            second_started = asyncio.Event()
+
+            async def first():
+                first_started.set()
+                await release.wait()
+
+            async def second():
+                second_started.set()
+
+            one = asyncio.create_task(run_locked(database.app_url, "sheet", first, retry=0.02))
+            await first_started.wait()
+            two = asyncio.create_task(run_locked(database.app_url, "sheet", second, retry=0.02))
+            await asyncio.sleep(0.08)
+            self.assertFalse(second_started.is_set())
+            release.set()
+            await asyncio.wait_for(one, 1)
+            await asyncio.wait_for(two, 1)
+            self.assertTrue(second_started.is_set())
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            database.close()
+
+    def test_tc800_configuration_never_raises(self):
+        base = {"STATE_DIRECTORY": "/tmp/state"}
+        self.assertFalse(SheetConfig.from_env(base).enabled)
+        for changed, reason in (({"MARONG_SHEET": "bad"}, "mode"),
+                                ({"MARONG_SHEET": "1"}, "url"),
+                                ({"MARONG_SHEET": "1", "SHEET_URL": "https://script.google.com/macros/s/x/exec"}, "friends"),
+                                ({"MARONG_SHEET": "1", "SHEET_URL": "https://script.google.com/macros/s/x/exec",
+                                  "MARONG_SHEET_FRIENDS": "x"}, "friends"),
+                                ({"MARONG_SHEET": "1", "SHEET_URL": "https://script.google.com/macros/s/x/exec",
+                                  "MARONG_SHEET_FRIENDS": "7", "MARONG_SHEET_SINCE": "bad"}, "since")):
+            config = SheetConfig.from_env({**base, **changed})
+            self.assertFalse(config.enabled)
+            self.assertEqual(config.reason, reason)
+        valid = SheetConfig.from_env({**base, "MARONG_SHEET": "guide",
+                                      "SHEET_URL": "https://script.google.com/macros/s/x/exec",
+                                      "MARONG_SHEET_FRIENDS": "7", "MARONG_SHEET_SINCE": "2026-12-26T15:40:08+09:00"})
+        self.assertTrue(valid.enabled)
 
 
 if __name__ == "__main__":

@@ -2,18 +2,33 @@
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, time
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
+import re
 import tempfile
+import time as clock
 from typing import Iterable
+from zoneinfo import ZoneInfo
+
+import httpx
+import psycopg
+from psycopg.rows import dict_row
+
+from marong import report_tabs
 
 
 GUIDE_TAB = "앱 읽는 법"
 DATA_TABS = ("대화", "임베딩", "들어간 기억", "요약·메모", "통화 세션")
+SHEET_URL = re.compile(r"^https://script\.google\.com/macros/s/[^/]+/exec$")
+TRANSIENT_STATUS = {429, 500, 502, 503, 504}
+log = logging.getLogger(__name__)
 
 
 class StateError(ValueError):
@@ -164,3 +179,289 @@ def ended_period_due(period_state: dict, period: Period, now: datetime) -> bool:
     if checked is None:
         return True
     return checked < now.date().isoformat() and now.timetz().replace(tzinfo=None) >= time(4)
+
+
+def failure_delay(streak: int) -> int:
+    return (300, 600, 1200, 1800)[min(max(streak, 1) - 1, 3)]
+
+
+def poll_failure_delay(streak: int) -> int:
+    return (60, 120, 240, 300)[min(max(streak, 1) - 1, 3)]
+
+
+@dataclass(frozen=True)
+class SheetConfig:
+    mode: str
+    url: str
+    friend_ids: tuple[int, ...]
+    since: datetime | None
+    state_path: Path
+    reason: str | None = None
+
+    @classmethod
+    def from_env(cls, env=os.environ) -> "SheetConfig":
+        mode = (env.get("MARONG_SHEET") or "0").strip()
+        state_path = Path(env.get("STATE_DIRECTORY") or ".") / "sheet-sync.json"
+        if mode in ("", "0"):
+            return cls("0", "", (), None, state_path)
+        if mode not in ("guide", "1"):
+            return cls("0", "", (), None, state_path, "mode")
+        url = (env.get("SHEET_URL") or "").strip()
+        if not SHEET_URL.fullmatch(url):
+            return cls("0", "", (), None, state_path, "url")
+        try:
+            friend_ids = tuple(sorted({int(value) for value in (env.get("MARONG_SHEET_FRIENDS") or "").split()}))
+        except ValueError:
+            return cls("0", "", (), None, state_path, "friends")
+        if not friend_ids:
+            return cls("0", "", (), None, state_path, "friends")
+        try:
+            since = datetime.fromisoformat((env.get("MARONG_SHEET_SINCE") or "").strip())
+        except ValueError:
+            return cls("0", "", (), None, state_path, "since")
+        if since.tzinfo is None:
+            return cls("0", "", (), None, state_path, "since")
+        return cls(mode, url, friend_ids, since, state_path)
+
+    @property
+    def enabled(self) -> bool:
+        return self.mode in ("guide", "1") and self.reason is None
+
+
+@dataclass
+class Snapshot:
+    tabs: list[dict]
+    state: dict
+    rows: int
+    calls_skipped_name: bool = False
+
+
+class SheetSync:
+    """Own the one in-process poll/build/send sequence."""
+
+    def __init__(self, database_url: str, config: SheetConfig | None = None, *, client=None,
+                 now=None, sleep=asyncio.sleep, snapshot_builder=None):
+        self.database_url = database_url
+        self.config = config or SheetConfig.from_env()
+        self._client = client
+        self._owns_client = client is None
+        self._now = now or (lambda: datetime.now(ZoneInfo("Asia/Seoul")))
+        self._sleep = sleep
+        self._snapshot_builder = snapshot_builder or self._build_snapshot
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sheet-sync")
+        self._connection = None
+        self._closed = False
+        self._pending_asked = False
+        self._failure_streak = 0
+        self._poll_streak = 0
+        self._last_missing_log = 0.0
+
+    @property
+    def enabled(self) -> bool:
+        return self.config.enabled
+
+    def _connect(self):
+        return psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=5,
+                               options="-c statement_timeout=5000")
+
+    def _build_snapshot(self, now: datetime, force: bool) -> Snapshot:
+        periods = periods_since(self.config.since, now)
+        current = period_for(periods, now)
+        tab_periods = {sheet_tab_name(base, period): period.start.isoformat()
+                       for period in periods for base in DATA_TABS}
+        state, first = load_state(self.config.state_path, self.config.friend_ids, tab_periods)
+        due = [period for period in periods if period == current
+               or ended_period_due(state["periods"].get(period.start.isoformat(), {}), period, now)]
+        selected_tabs = []
+        total_rows = 0
+        calls_skipped = False
+        with self._connect() as connection:
+            self._connection = connection
+            connection.read_only = True
+            try:
+                found = connection.execute("SELECT id FROM marong.friends WHERE id = ANY(%s)",
+                                           (list(self.config.friend_ids),)).fetchall()
+                if sorted(row["id"] for row in found) != list(self.config.friend_ids):
+                    raise StateError("friends")
+                for period in due:
+                    tabs, counts = report_tabs.build(
+                        connection, period.start, min(period.end, now), now.tzinfo, now=now, vectors=False,
+                        friend_ids=set(self.config.friend_ids), include_friends=False)
+                    calls_skipped = calls_skipped or counts.get("calls_skipped_name", False)
+                    renamed = rename_tabs(tabs, period)
+                    guide = next(item for item in renamed if item["name"] == GUIDE_TAB)
+                    data_tabs = [item for item in renamed if item["name"] != GUIDE_TAB]
+                    if period == current and not any(item["name"] == GUIDE_TAB for item in selected_tabs):
+                        selected_tabs.append(guide)
+                    period_key = period.start.isoformat()
+                    saved = state["periods"].get(period_key, {})
+                    old_ids = saved.get("message_ids", [])
+                    existing = []
+                    if old_ids:
+                        existing = [row["id"] for row in connection.execute(
+                            "SELECT id FROM marong.messages WHERE id = ANY(%s)", (old_ids,)).fetchall()]
+                    missing = missing_message_ids(old_ids, existing)
+                    if missing:
+                        raise StateError(f"missing_rows:{len(missing)}")
+                    forced = [item["name"] for item in data_tabs] if force or first else []
+                    changed, hashes = changed_tabs(data_tabs, saved.get("hashes", {}), force=forced)
+                    if self.config.mode == "1":
+                        selected_tabs.extend(changed)
+                    talk = next((item for item in data_tabs if item["name"].startswith("앱 대화 ")), None)
+                    if self.config.mode == "1":
+                        state["periods"][period_key] = {
+                            "end": period.end.isoformat(),
+                            "message_ids": message_ids(talk) if talk else [],
+                            "hashes": {**saved.get("hashes", {}), **hashes},
+                            "checked_day": now.date().isoformat(),
+                        }
+            finally:
+                self._connection = None
+        validate_app_tabs(selected_tabs)
+        total_rows = sum(len(item["rows"]) for item in selected_tabs)
+        return Snapshot(selected_tabs, state, total_rows, calls_skipped)
+
+    async def _ensure_client(self):
+        if self._client is None:
+            self._client = httpx.AsyncClient(follow_redirects=True)
+        return self._client
+
+    async def _post(self, payload: dict, timeout: float):
+        client = await self._ensure_client()
+        return await client.post(self.config.url, content=json.dumps(payload, ensure_ascii=False).encode(),
+                                 headers={"Content-Type": "application/json"}, timeout=timeout)
+
+    @staticmethod
+    def _answer(response: httpx.Response) -> tuple[dict | None, str | None]:
+        if response.status_code != 200:
+            return None, f"http_{response.status_code}"
+        try:
+            answer = response.json()
+        except ValueError:
+            return None, "json"
+        if not isinstance(answer, dict) or answer.get("ok") is not True:
+            return None, "busy" if isinstance(answer, dict) and answer.get("error") == "busy" else "script"
+        return answer, None
+
+    async def poll(self) -> tuple[bool, str | None]:
+        """Poll only in full mode because the deployed app consumes the request."""
+        if self.config.mode != "1":
+            return False, None
+        try:
+            response = await self._post({"poll": True}, 30)
+            answer, error = self._answer(response)
+        except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
+            return False, type(exc).__name__
+        except Exception as exc:
+            return False, type(exc).__name__
+        if error:
+            return False, error
+        asked = answer.get("asked")
+        return isinstance(asked, (int, float)) and asked > 0, None
+
+    async def send(self, tabs: list[dict], now: datetime) -> tuple[bool, str | None, int | None]:
+        validate_app_tabs(tabs)
+        payload = {"updated": now.strftime("%Y-%m-%d %H:%M:%S"), "tabs": tabs}
+        for attempt in range(2):
+            try:
+                response = await self._post(payload, 150)
+                _, error = self._answer(response)
+            except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
+                error, status = type(exc).__name__, None
+            else:
+                status = response.status_code
+            transient = status in TRANSIENT_STATUS if status is not None else error not in ("json", "script")
+            if not error:
+                return True, None, status
+            if attempt == 0 and transient:
+                await self._sleep(2)
+                continue
+            return False, error, status
+        return False, "unknown", None
+
+    async def sync_once(self, reason: str) -> bool:
+        started = clock.monotonic()
+        loop = asyncio.get_running_loop()
+        try:
+            snapshot = await loop.run_in_executor(self._executor, self._snapshot_builder,
+                                                  self._now(), reason in ("start", "asked"))
+            if not snapshot.tabs:
+                return True
+            ok, kind, status = await self.send(snapshot.tabs, self._now())
+            if not ok:
+                self._failure_streak += 1
+                log.warning("sheet_sync result=failed kind=%s status=%s streak=%s",
+                            kind, status or 0, self._failure_streak)
+                return False
+            await loop.run_in_executor(self._executor, save_state, self.config.state_path, snapshot.state)
+            self._failure_streak = 0
+            self._pending_asked = False
+            if snapshot.calls_skipped_name:
+                log.warning("sheet_calls_skipped reason=name")
+            size = sum(len(json.dumps(item, ensure_ascii=False).encode()) for item in snapshot.tabs)
+            log.info("sheet_sync result=ok reason=%s tabs=%s rows=%s bytes=%s seconds=%.3f",
+                     reason, len(snapshot.tabs), snapshot.rows, size, clock.monotonic() - started)
+            return True
+        except StateError as exc:
+            reason_text = str(exc)
+            if reason_text.startswith("missing_rows:"):
+                now_mono = clock.monotonic()
+                if not self._last_missing_log or now_mono - self._last_missing_log >= 3600:
+                    log.warning("sheet_blocked reason=missing_rows count=%s", reason_text.rsplit(":", 1)[1])
+                    self._last_missing_log = now_mono
+            else:
+                log.warning("sheet_off reason=%s", reason_text)
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._failure_streak += 1
+            log.warning("sheet_sync result=failed kind=%s status=0 streak=%s",
+                        type(exc).__name__, self._failure_streak)
+            return False
+
+    async def run(self) -> None:
+        if not self.enabled:
+            if self.config.reason:
+                log.warning("sheet_off reason=%s", self.config.reason)
+            return
+        anchor = clock.monotonic()
+        await self._sleep(60)
+        next_sync = anchor + 60
+        next_poll = anchor + 60
+        first = True
+        while True:
+            now_mono = clock.monotonic()
+            if self.config.mode == "1" and now_mono >= next_poll:
+                asked, error = await self.poll()
+                if error:
+                    self._poll_streak += 1
+                    next_poll = now_mono + poll_failure_delay(self._poll_streak)
+                else:
+                    self._poll_streak = 0
+                    next_poll = now_mono + 60
+                    self._pending_asked = self._pending_asked or asked
+            if first or self._pending_asked or now_mono >= next_sync:
+                reason = "start" if first else "asked" if self._pending_asked else "timer"
+                success = await self.sync_once(reason)
+                first = False
+                if success:
+                    next_sync = anchor + 300 * (int((clock.monotonic() - anchor) // 300) + 1)
+                else:
+                    next_sync = clock.monotonic() + failure_delay(self._failure_streak)
+            wake = min(next_sync, next_poll) if self.config.mode == "1" else next_sync
+            await self._sleep(max(0.05, wake - clock.monotonic()))
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        connection = self._connection
+        if connection is not None:
+            try:
+                connection.cancel()
+            except Exception:
+                pass
+        if self._client is not None and self._owns_client:
+            await self._client.aclose()
+        self._executor.shutdown(wait=False, cancel_futures=True)
