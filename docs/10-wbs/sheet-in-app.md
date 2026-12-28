@@ -243,7 +243,7 @@ flowchart TD
    ```
 
    `orca drive read --download`는 2.9MB까지 받아요. 넘으면 `orca sheets read --tab <탭> --range <범위> --json`으로 나눠 받아요. 이 명령은 한 번에 일부만 주고 `nextRange`로 이어지는 범위를 알려 줘요.
-2. **서버 백업.** AGENTS.md 순서대로 DB와 바뀔 파일을 백업하고, 되돌리기 스크립트를 `~/marong-deploy/<날짜>-sheet-in-app/`에 먼저 둬요. 서버 파일의 해시를 `main`과 비교해요.
+2. **서버 백업.** AGENTS.md 순서대로 DB와 바뀔 파일을 백업하고, 되돌리기 스크립트를 `~/marong-deploy/<날짜>-sheet-in-app/`에 먼저 둬요. 서버 파일의 해시를 기준 `main` 커밋 `c22b3ff`와 비교하고, 하나라도 다르면 반영하지 않아요.
 3. **주소 옮기기.** 값이 화면에 나오지 않게 파이프로만 옮겨요.
 
    ```bash
@@ -251,7 +251,7 @@ flowchart TD
      | grep -E '^SHEET_URL=' | ssh ovh 'sudo sh -c "umask 077; cat > /etc/marong-app/sheet-url.conf"'
    ssh ovh 'sudo grep -cE "^SHEET_URL=https://script\.google\.com/macros/s/[^/]+/exec$" /etc/marong-app/sheet-url.conf'   # 1이어야 함
    ```
-4. **끈 채로 반영.** 파일을 올리고 drop-in을 `MARONG_SHEET=0`으로 둔 뒤, 대화와 통화가 없을 때 재시작해요. 5분 로그 오류를 보고 메모리 기준값을 적어요.
+4. **끈 채로 반영.** 파일을 올리고 서버 Python으로 `import run_app`을 확인해요. drop-in을 `MARONG_SHEET=0`으로 둔 뒤, 대화와 통화가 없을 때 재시작해요. 5분 로그 오류를 보고 메모리 기준값을 적어요.
 5. **개수 점검.** 서버에서 `--dry-run`을 돌려요. `앱 대화`의 행 수가 같은 조건으로 DB에서 센 수와 같고, 가장 작은 글 번호가 3960이어야 해요.
 6. **안내 탭만(TC-805).** `MARONG_SHEET=guide`로 재시작해요. `guide`에서는 새로고침 부탁을 묻지 않아요. `앱 읽는 법`이 생기면 시트를 다시 받아 옛 탭을 백업과 비교해요. `새로고침` 탭은 체크박스와 상태 칸 중 바뀐 칸을 따로 적고, 나머지 옛 탭 7개는 모든 칸이 완전히 같아야 해요. 나머지 7개 중 하나라도 다르면 `0`으로 되돌리고 멈춰요.
 7. **모두 켜기(TC-806).** `MARONG_SHEET=1`로 재시작해요. 옛 탭을 한 번 더 비교해 `새로고침` 탭의 바뀐 칸은 따로 적고 나머지 옛 탭 7개가 완전히 같은지 확인해요. 새 탭의 행 수와 번호 집합이 DB와 같은지, 중복이 0인지도 봐요.
@@ -283,9 +283,9 @@ flowchart TD
 
 | TASK | 상태 | 커밋 | 확인한 것 |
 | --- | --- | --- | --- |
-| TASK-620 | 완료 | `d04d0c9` | TC-790·TC-802: `tests/test_report.py` 108개 검사 통과, 새 모듈에서 `openpyxl` 미사용 |
-| TASK-621 | 완료 | `b2c65ae` | TC-791~795: `tests/test_sheet_sync.py` 5개 테스트 통과 |
-| TASK-622 | 완료 | `8a4b45b` | TC-796~801: 가짜 웹 앱·DB 잠금·설정·취소 테스트 통과, `test_unified_entry.py` 8개 테스트 통과 |
-| TASK-623 | 완료 | `96d1eb5` | TC-797: 출력에 기간·탭별 행 수·크기·최소/최대 메시지 번호만 있음을 확인 |
-| TASK-624 | 완료 | `cb84490` | TC-802·TC-803: 옛 명령의 웹 요청 0번, 엑셀 회귀 검사와 50회 메모리 검사 통과. 반영·되돌리기 스크립트의 번들 해시 확인 통과 |
+| TASK-620 | 완료 | `d04d0c9` | TC-790·TC-802: `tests/test_report.py` 77개 검사 통과, 새 모듈에서 `openpyxl` 미사용 |
+| TASK-621 | 완료 | `b2c65ae` | TC-791~795: 실제 DB 스냅샷·상태 파일·다음 갱신을 포함한 `tests/test_sheet_sync.py` 전체 20개 테스트 통과 |
+| TASK-622 | 완료 | `8a4b45b` | TC-796~801: 가짜 웹 앱·DB 잠금·설정·취소 테스트 통과, `tests/test_unified_entry.py` 8개 테스트 통과 |
+| TASK-623 | 완료 | `96d1eb5` | TC-797: 꺼진 모드에서도 실제 DB로 점검하고, 출력에는 기간·탭별 행 수·크기·최소/최대 메시지 번호만 있음을 확인 |
+| TASK-624 | 완료 | `cb84490`, 이 작업의 검토 수정 커밋 | TC-802·TC-803과 전체 회귀: 리포트 77개 검사, 시트 20개·앱 작업 8개·업데이트 내역 6개·반영 3개 테스트 통과 |
 | TASK-625 | 시작 전 | | |

@@ -27,7 +27,6 @@ import tarfile
 
 RELEASE = "20261229-sheet-in-app"
 APP_ROOT = Path("/opt/marong-app")
-LEGACY_ROOT = Path("/opt/marong")
 DROPIN = Path("/etc/systemd/system/marong-app.service.d/zzzzzzzzzzz-sheet.conf")
 URL_FILE = Path("/etc/marong-app/sheet-url.conf")
 LEGACY_UNITS = (
@@ -41,18 +40,28 @@ FILES = (
     ("marong/report_tabs.py", APP_ROOT / "marong/report_tabs.py"),
     ("marong/sheet_sync.py", APP_ROOT / "marong/sheet_sync.py"),
     ("marong/work_loops.py", APP_ROOT / "marong/work_loops.py"),
-    ("tools/report.py", LEGACY_ROOT / "tools/report.py"),
+    ("tools/report.py", APP_ROOT / "tools/report.py"),
     ("marong/changelog/20261229-sheet-in-app.json",
      APP_ROOT / "marong/changelog/20261229-sheet-in-app.json"),
 )
 # Filled from the reviewed tree. The release script rejects any other bundle.
 EXPECTED = {
-    "run_app.py": "dd795f11f955d872a6f833e9cc6dc3e0a52fd0092fc96e5e2540ad35ab7c91c7",
+    "run_app.py": "12474ef649d3a72b0fbd16eb84bbd75ab839d97ef416f6ea25551d8aadc6b04e",
     "marong/report_tabs.py": "7a5181ed33a4a0b79091ce55fc40674071af66f306f48b228f8b9e8fed7ff5e7",
-    "marong/sheet_sync.py": "f074718fec6f1116b04bc3b1915e3882a2499e522e31e53d39ccea826f705708",
+    "marong/sheet_sync.py": "4faf4a40f56973f924d0462ac4c7ed71e50356deee7adde460e628c06d97dd9d",
     "marong/work_loops.py": "251c50fcf6409f3a8441adde9bc1dada923462bd64a04b38a017385dab621b56",
     "tools/report.py": "f44dcd002c1ac8b0a3925f19ce87bb6ae7e2d3c5a469c09dd62f772908e06fc9",
-    "marong/changelog/20261229-sheet-in-app.json": "eabe73f9085fa1cb70a4a7e673651b8f33c366db0cb7607a71f03b65032a07cf",
+    "marong/changelog/20261229-sheet-in-app.json": "7b8411145aadbf93fe5811b57cd24cadc8820f14172198cf2465fb08c452a689",
+}
+# The reviewed server baseline is main c22b3ff. ``None`` means the release
+# creates that file and therefore refuses to overwrite an unreviewed one.
+BASELINE = {
+    "run_app.py": "067658a3df13624d2142bea3de89bd3d852e6bb2b6adfefa229ae033977f5665",
+    "marong/report_tabs.py": None,
+    "marong/sheet_sync.py": None,
+    "marong/work_loops.py": "649980b3164f974624eae4fe39ae3f1348d7087842be30fbd68841a6dc9eeca4",
+    "tools/report.py": "0131eb11e6644f388ecfed6f3a08d5a1a87a53e42b6a24b13cca5710abe8bad7",
+    "marong/changelog/20261229-sheet-in-app.json": None,
 }
 
 
@@ -99,16 +108,36 @@ def unit_state(name):
     return result.stdout.strip() or "not-found"
 
 
+def baseline_status():
+    output = []
+    mismatches = []
+    for source, target in FILES:
+        current = sha(target.read_bytes()) if target.is_file() else None
+        expected = BASELINE[source]
+        matches = current == expected
+        output.append({"path": str(target), "current": current[:16] if current else "absent",
+                       "baseline": expected[:16] if expected else "absent", "baseline_ok": matches,
+                       "release": EXPECTED[source][:16]})
+        if not matches:
+            mismatches.append(source)
+    return output, mismatches
+
+
+def require_baseline():
+    _, mismatches = baseline_status()
+    if mismatches:
+        fail("server files differ from main c22b3ff: " + ", ".join(mismatches))
+
+
 def status(bundle):
     read_bundle(bundle)
-    output = []
-    for source, target in FILES:
-        current = sha(target.read_bytes())[:16] if target.is_file() else "absent"
-        output.append({"path": str(target), "current": current, "release": EXPECTED[source][:16]})
+    output, mismatches = baseline_status()
     print(json.dumps({"files": output,
                       "dropin": "present" if DROPIN.exists() else "absent",
                       "url_file": "configured" if URL_FILE.exists() else "absent",
                       "legacy_units": {name: unit_state(name) for name in LEGACY_UNITS}}, sort_keys=True))
+    if mismatches:
+        fail("server files differ from main c22b3ff: " + ", ".join(mismatches))
 
 
 def validate_url_file():
@@ -184,16 +213,28 @@ def db_backup(bundle):
     target = folder / "marong-before.dump"
     if target.exists():
         fail("database backup already exists")
-    result = subprocess.run(["runuser", "-u", "postgres", "--", "pg_dump", "-Fc", "-f", str(target), "marong"])
+    with target.open("xb") as output:
+        os.chmod(target, 0o600)
+        result = subprocess.run(["runuser", "-u", "postgres", "--", "pg_dump", "-Fc", "marong"], stdout=output)
     if result.returncode:
+        target.unlink(missing_ok=True)
         fail("pg_dump failed")
-    os.chmod(target, 0o600)
     print("db_backup=ok path=" + str(target))
+
+
+def verify_server_import():
+    result = subprocess.run(
+        ["runuser", "-u", "marong", "--", str(APP_ROOT / ".venv/bin/python"), "-c", "import run_app"],
+        cwd=APP_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode:
+        fail("server Python could not import run_app")
 
 
 def apply(bundle):
     require_root()
     contents = read_bundle(bundle)
+    require_baseline()
     validate_url_file()
     friends, since = deployment_config()
     folder = make_backup()
@@ -205,6 +246,7 @@ def apply(bundle):
             path.rename(folder / (name + ".retired"))
     for source, target in FILES:
         put(target, contents[source])
+    verify_server_import()
     dropin = ("[Service]\nEnvironmentFile=-/etc/marong-app/sheet-url.conf\n"
               "Environment=MARONG_SHEET=0\n"
               f'Environment="MARONG_SHEET_FRIENDS={friends}"\n'

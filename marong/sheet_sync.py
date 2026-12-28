@@ -83,14 +83,16 @@ def sheet_tab_name(base: str, period: Period | None = None) -> str:
     return f"앱 {base} {period.label}"
 
 
-def rename_tabs(tabs: list[dict], period: Period) -> list[dict]:
+def rename_tabs(tabs: list[dict], period: Period, *, include_empty=()) -> list[dict]:
+    include_empty = set(include_empty)
     renamed = []
     for item in tabs:
         if item["name"] == "친구·공유":
             continue
-        if item["name"] != "대화" and item["name"] != "읽는 법" and not item["rows"]:
+        name = sheet_tab_name(item["name"], period)
+        if item["name"] != "대화" and item["name"] != "읽는 법" and not item["rows"] and name not in include_empty:
             continue
-        renamed.append({**item, "name": sheet_tab_name(item["name"], period)})
+        renamed.append({**item, "name": name})
     return renamed
 
 
@@ -191,7 +193,7 @@ def save_state(path: Path, state: dict) -> None:
 def ended_period_due(period_state: dict, period: Period, now: datetime) -> bool:
     if period.end > now:
         return False
-    checked = period_state.get("checked_day")
+    checked = period_state.get("ended_checked_day")
     if checked is None:
         return True
     return checked < now.date().isoformat() and now.timetz().replace(tzinfo=None) >= time(4)
@@ -238,6 +240,23 @@ class SheetConfig:
         if since.tzinfo is None:
             return cls("0", "", (), None, state_path, "since")
         return cls(mode, url, friend_ids, since, state_path)
+
+    @classmethod
+    def from_dry_run_env(cls, env=os.environ) -> "SheetConfig":
+        state_path = Path(env.get("STATE_DIRECTORY") or ".") / "sheet-sync.json"
+        try:
+            friend_ids = tuple(sorted({int(value) for value in (env.get("MARONG_SHEET_FRIENDS") or "").split()}))
+        except ValueError:
+            return cls("0", "", (), None, state_path, "friends")
+        if not friend_ids:
+            return cls("0", "", (), None, state_path, "friends")
+        try:
+            since = datetime.fromisoformat((env.get("MARONG_SHEET_SINCE") or "").strip())
+        except ValueError:
+            return cls("0", "", (), None, state_path, "since")
+        if since.tzinfo is None:
+            return cls("0", "", (), None, state_path, "since")
+        return cls("0", "", friend_ids, since, state_path)
 
     @property
     def enabled(self) -> bool:
@@ -304,30 +323,39 @@ class SheetSync:
                         connection, period.start, min(period.end, now), now.tzinfo, now=now, vectors=False,
                         friend_ids=set(self.config.friend_ids), include_friends=False)
                     calls_skipped = calls_skipped or counts.get("calls_skipped_name", False)
-                    renamed = rename_tabs(tabs, period)
+                    period_key = period.start.isoformat()
+                    saved = state["periods"].get(period_key, {})
+                    renamed = rename_tabs(tabs, period, include_empty=saved.get("hashes", {}))
                     guide = next(item for item in renamed if item["name"] == GUIDE_TAB)
                     data_tabs = [item for item in renamed if item["name"] != GUIDE_TAB]
                     if period == current and not any(item["name"] == GUIDE_TAB for item in selected_tabs):
                         selected_tabs.append(guide)
-                    period_key = period.start.isoformat()
-                    saved = state["periods"].get(period_key, {})
                     old_ids = saved.get("message_ids", [])
                     existing = scoped_message_ids(connection, old_ids, self.config.friend_ids)
                     missing = missing_message_ids(old_ids, existing)
                     if missing:
-                        raise StateError(f"missing_rows:{len(missing)}")
-                    forced = [item["name"] for item in data_tabs] if force or first else []
+                        now_mono = clock.monotonic()
+                        if not self._last_missing_log or now_mono - self._last_missing_log >= 3600:
+                            log.warning("sheet_blocked reason=missing_rows count=%s", len(missing))
+                            self._last_missing_log = now_mono
+                        continue
+                    forced = ([item["name"] for item in data_tabs]
+                              if first or (force and period == current) else [])
                     changed, hashes = changed_tabs(data_tabs, saved.get("hashes", {}), force=forced)
                     if self.config.mode == "1":
                         selected_tabs.extend(changed)
                     talk = next((item for item in data_tabs if item["name"].startswith("앱 대화 ")), None)
                     if self.config.mode == "1":
-                        state["periods"][period_key] = {
+                        period_state = {
                             "end": period.end.isoformat(),
                             "message_ids": message_ids(talk) if talk else [],
                             "hashes": {**saved.get("hashes", {}), **hashes},
-                            "checked_day": now.date().isoformat(),
                         }
+                        if period.end <= now:
+                            period_state["ended_checked_day"] = now.date().isoformat()
+                        elif saved.get("ended_checked_day"):
+                            period_state["ended_checked_day"] = saved["ended_checked_day"]
+                        state["periods"][period_key] = period_state
             finally:
                 self._connection = None
         validate_app_tabs(selected_tabs)
@@ -446,6 +474,7 @@ class SheetSync:
         first = True
         while True:
             now_mono = clock.monotonic()
+            asked_now = False
             if self.config.mode == "1" and now_mono >= next_poll:
                 asked, error = await self.poll()
                 if error:
@@ -454,8 +483,9 @@ class SheetSync:
                 else:
                     self._poll_streak = 0
                     next_poll = now_mono + 60
+                    asked_now = asked
                     self._pending_asked = self._pending_asked or asked
-            if first or self._pending_asked or now_mono >= next_sync:
+            if first or asked_now or now_mono >= next_sync:
                 reason = "start" if first else "asked" if self._pending_asked else "timer"
                 success = await self.sync_once(reason)
                 first = False
@@ -492,8 +522,8 @@ def dry_run_lines(period: Period, tabs: list[dict]) -> list[str]:
 
 
 def dry_run(database_url: str, config: SheetConfig, now: datetime) -> list[str]:
-    if not config.enabled:
-        raise StateError(config.reason or "mode")
+    if config.reason or not config.friend_ids or config.since is None:
+        raise StateError(config.reason or "scope")
     output = []
     with psycopg.connect(database_url, row_factory=dict_row, connect_timeout=5,
                          options="-c statement_timeout=5000") as connection:
@@ -517,7 +547,7 @@ def main(argv=None) -> int:
     if not args.dry_run:
         parser.error("--dry-run만 지원합니다")
     load_dotenv()
-    config = SheetConfig.from_env()
+    config = SheetConfig.from_dry_run_env()
     try:
         lines = dry_run(os.getenv("DATABASE_URL") or "postgresql:///marong", config,
                         datetime.now(ZoneInfo(os.getenv("TIMEZONE") or "Asia/Seoul")))

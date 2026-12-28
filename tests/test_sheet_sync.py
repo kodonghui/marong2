@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from aiohttp import web
@@ -18,9 +19,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from marong.sheet_sync import (GUIDE_TAB, SheetConfig, SheetSync, Snapshot, StateError, changed_tabs,
-                               dry_run_lines, ended_period_due, failure_delay, load_state, message_ids, missing_message_ids,
+                               dry_run, dry_run_lines, ended_period_due, failure_delay, load_state, message_ids, missing_message_ids,
                                period_for, periods_since, poll_failure_delay, rename_tabs, save_state,
                                scoped_message_ids, sheet_tab_name, validate_app_tabs)
+import marong.sheet_sync as sheet_sync_module
 from marong.work_loops import LOCKS, run_locked
 from pg import TestDB
 
@@ -100,8 +102,8 @@ class SheetSyncStateTest(unittest.TestCase):
 
         ended = periods_since(at("2026-12-26T15:40:08"), at("2027-01-02T00:00:00"))[0]
         self.assertTrue(ended_period_due({}, ended, at("2027-01-01T00:01:00")))
-        self.assertFalse(ended_period_due({"checked_day": "2027-01-01"}, ended, at("2027-01-02T03:59:59")))
-        self.assertTrue(ended_period_due({"checked_day": "2027-01-01"}, ended, at("2027-01-02T04:00:00")))
+        self.assertFalse(ended_period_due({"ended_checked_day": "2027-01-01"}, ended, at("2027-01-02T03:59:59")))
+        self.assertTrue(ended_period_due({"ended_checked_day": "2027-01-01"}, ended, at("2027-01-02T04:00:00")))
 
     def test_tc797_dry_run_contains_counts_and_ids_only(self):
         period = periods_since(at("2026-12-26T15:40:08"), at("2026-12-27T00:00:00"))[0]
@@ -202,6 +204,43 @@ class SheetSyncNetworkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.server.posts), before)
         await guide.close()
 
+    async def test_tc796_failed_asked_refresh_obeys_backoff(self):
+        class FakeClock:
+            value = 0.0
+
+            def monotonic(self):
+                return self.value
+
+            async def sleep(self, seconds):
+                self.value += seconds
+                if self.value >= 24 * 60:
+                    raise asyncio.CancelledError
+
+        fake = FakeClock()
+        sync = SheetSync("unused", self.config(), sleep=fake.sleep,
+                         snapshot_builder=lambda now, force: self.snapshot())
+        polls = 0
+        attempts = []
+
+        async def poll():
+            nonlocal polls
+            polls += 1
+            return polls == 1, None
+
+        async def fail(reason):
+            attempts.append(fake.value)
+            sync._failure_streak += 1
+            return False
+
+        sync.poll = poll
+        sync.sync_once = fail
+        with patch.object(sheet_sync_module.clock, "monotonic", fake.monotonic):
+            with self.assertRaises(asyncio.CancelledError):
+                await sync.run()
+        self.assertEqual(attempts, [60, 360, 960])
+        self.assertTrue(sync._pending_asked)
+        await sync.close()
+
     async def test_tc797_backoff_and_logs_do_not_expose_payload_or_url(self):
         self.assertEqual([failure_delay(i) for i in range(1, 6)], [300, 600, 1200, 1800, 1800])
         self.assertEqual([poll_failure_delay(i) for i in range(1, 6)], [60, 120, 240, 300, 300])
@@ -246,8 +285,133 @@ class SheetSyncNetworkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([post for post in self.server.posts if "tabs" in post]), 2)
         await sync.close()
 
+    async def test_tc793_real_database_retry_and_next_snapshot(self):
+        database = TestDB()
+        database.apply_unified_prerequisites()
+        database.apply_unified()
+        friend = database.admin("INSERT INTO marong.friends(name) VALUES ('시험 친구') RETURNING id")[0][0]
+        database.admin("INSERT INTO marong.people(user_key,name,friend_id) VALUES ('app-user:retry','시험 친구',%s)",
+                       (friend,))
+        database.admin("INSERT INTO marong.rooms(room_key,is_channel,owner_friend_id) "
+                       "VALUES ('app:retry',true,%s)", (friend,))
+        first = database.admin(
+            "INSERT INTO marong.messages(room_key,user_key,role,content,created_at) "
+            "VALUES ('app:retry','app-user:retry','user','지어낸 첫 글',%s) RETURNING id",
+            (at("2026-12-28T12:00:00"),),
+        )[0][0]
+        config = SheetConfig("1", self.url, (friend,), at("2026-12-26T15:40:08"),
+                             Path(self.temp.name) / "real-db-state.json")
+        sync = SheetSync(database.app_url, config, now=lambda: at("2026-12-29T00:05:00"))
+        try:
+            self.server.fail_uploads = 1
+            self.assertTrue(await sync.sync_once("start"))
+            state, _ = load_state(config.state_path, (friend,), {})
+            period = next(iter(state["periods"].values()))
+            self.assertIn(first, period["message_ids"])
+            second = database.admin(
+                "INSERT INTO marong.messages(room_key,user_key,role,content,created_at) "
+                "VALUES ('app:retry','app-user:retry','user','지어낸 다음 글',%s) RETURNING id",
+                (at("2026-12-28T12:01:00"),),
+            )[0][0]
+            self.assertTrue(await sync.sync_once("timer"))
+            state, _ = load_state(config.state_path, (friend,), {})
+            period = next(iter(state["periods"].values()))
+            self.assertEqual(period["message_ids"], [first, second])
+        finally:
+            await sync.close()
+            database.close()
+
 
 class SheetSyncIntegrationTest(unittest.TestCase):
+    def fixture(self, folder):
+        database = TestDB()
+        database.apply_unified_prerequisites()
+        database.apply_unified()
+        friend = database.admin("INSERT INTO marong.friends(name) VALUES ('시험 친구') RETURNING id")[0][0]
+        database.admin("INSERT INTO marong.people(user_key,name,friend_id) VALUES ('app-user:test','시험 친구',%s)",
+                       (friend,))
+        database.admin("INSERT INTO marong.rooms(room_key,is_channel,owner_friend_id) VALUES ('app:test',true,%s)",
+                       (friend,))
+        config = SheetConfig("1", "http://127.0.0.1/unused", (friend,), at("2026-12-26T15:40:08"),
+                             Path(folder) / "sheet-sync.json")
+        return database, friend, SheetSync(database.app_url, config)
+
+    @staticmethod
+    def add_message(database, when, content="지어낸 글"):
+        return database.admin(
+            "INSERT INTO marong.messages(room_key,user_key,role,content,created_at) "
+            "VALUES ('app:test','app-user:test','user',%s,%s) RETURNING id", (content, when),
+        )[0][0]
+
+    def test_tc795_empty_previously_sent_tab_is_cleared(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database, friend, sync = self.fixture(folder)
+            try:
+                message = self.add_message(database, at("2026-12-27T00:00:00"))
+                summary = database.admin(
+                    "INSERT INTO marong.summaries(room_key,first_id,last_id,content,created_at) "
+                    "VALUES ('app:test',%s,%s,'지어낸 요약',%s) RETURNING id",
+                    (message, message, at("2026-12-27T00:01:00")),
+                )[0][0]
+                first = sync._build_snapshot(at("2026-12-27T00:05:00"), False)
+                self.assertTrue(next(item for item in first.tabs if item["name"].startswith("앱 요약·메모"))["rows"])
+                save_state(sync.config.state_path, first.state)
+                forget = database.admin(
+                    "INSERT INTO marong.memory_forgets(friend_id,via,request_key) "
+                    "VALUES (%s,'screen','sheet-test') RETURNING id", (friend,),
+                )[0][0]
+                database.admin(
+                    "INSERT INTO marong.forget_marks(forget_id,friend_id,target_type,target_id,state) "
+                    "VALUES (%s,%s,'summary',%s,'hidden')", (forget, friend, summary),
+                )
+                second = sync._build_snapshot(at("2026-12-27T00:10:00"), False)
+                cleared = next(item for item in second.tabs if item["name"].startswith("앱 요약·메모"))
+                self.assertEqual(cleared["rows"], [])
+            finally:
+                asyncio.run(sync.close())
+                database.close()
+
+    def test_tc794_missing_ended_period_does_not_block_current_period(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database, _, sync = self.fixture(folder)
+            try:
+                old = self.add_message(database, at("2026-12-31T23:58:00"), "지어낸 옛 글")
+                self.add_message(database, at("2027-01-01T00:01:00"), "지어낸 현재 글")
+                first = sync._build_snapshot(at("2027-01-02T04:01:00"), False)
+                save_state(sync.config.state_path, first.state)
+                database.admin("DELETE FROM marong.messages WHERE id=%s", (old,))
+                current = self.add_message(database, at("2027-01-02T05:00:00"), "지어낸 새 글")
+                with self.assertLogs("marong.sheet_sync", logging.WARNING) as captured:
+                    second = sync._build_snapshot(at("2027-01-03T04:01:00"), False)
+                names = [item["name"] for item in second.tabs]
+                self.assertIn("앱 대화 2027-01", names)
+                self.assertNotIn("앱 대화 2026-12-26~", names)
+                self.assertIn(current, message_ids(next(item for item in second.tabs if item["name"] == "앱 대화 2027-01")))
+                self.assertIn("reason=missing_rows", "\n".join(captured.output))
+            finally:
+                asyncio.run(sync.close())
+                database.close()
+
+    def test_tc795_ended_period_is_checked_after_midnight_and_not_forced_later(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database, _, sync = self.fixture(folder)
+            try:
+                self.add_message(database, at("2026-12-31T23:58:00"))
+                first = sync._build_snapshot(at("2026-12-31T23:59:00"), False)
+                save_state(sync.config.state_path, first.state)
+                late = self.add_message(database, at("2026-12-31T23:59:30"), "지어낸 늦은 글")
+                self.add_message(database, at("2027-01-01T00:01:00"))
+                after_midnight = sync._build_snapshot(at("2027-01-01T00:04:00"), False)
+                ended = next(item for item in after_midnight.tabs if item["name"] == "앱 대화 2026-12-26~")
+                self.assertIn(late, message_ids(ended))
+                save_state(sync.config.state_path, after_midnight.state)
+                daily = sync._build_snapshot(at("2027-01-02T04:01:00"), True)
+                self.assertNotIn("앱 대화 2026-12-26~", [item["name"] for item in daily.tabs])
+                self.assertIn("앱 대화 2027-01", [item["name"] for item in daily.tabs])
+            finally:
+                asyncio.run(sync.close())
+                database.close()
+
     def test_tc794_deleted_or_moved_rows_block_but_forgotten_rows_do_not(self):
         database = TestDB()
         try:
@@ -323,6 +487,28 @@ class SheetSyncIntegrationTest(unittest.TestCase):
                                       "SHEET_URL": "https://script.google.com/macros/s/x/exec",
                                       "MARONG_SHEET_FRIENDS": "7", "MARONG_SHEET_SINCE": "2026-12-26T15:40:08+09:00"})
         self.assertTrue(valid.enabled)
+        dry = SheetConfig.from_dry_run_env({**base, "MARONG_SHEET": "0", "MARONG_SHEET_FRIENDS": "7",
+                                            "MARONG_SHEET_SINCE": "2026-12-26T15:40:08+09:00"})
+        self.assertIsNone(dry.reason)
+        self.assertEqual(dry.friend_ids, (7,))
+        self.assertIsNotNone(dry.since)
+
+    def test_tc797_dry_run_works_while_delivery_mode_is_off(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database, friend, sync = self.fixture(folder)
+            try:
+                self.add_message(database, at("2026-12-28T12:00:00"))
+                config = SheetConfig.from_dry_run_env({
+                    "STATE_DIRECTORY": folder,
+                    "MARONG_SHEET": "0",
+                    "MARONG_SHEET_FRIENDS": str(friend),
+                    "MARONG_SHEET_SINCE": "2026-12-26T15:40:08+09:00",
+                })
+                output = dry_run(database.app_url, config, at("2026-12-29T00:00:00"))
+                self.assertTrue(any(line.startswith("tab=앱 대화") and "rows=1" in line for line in output))
+            finally:
+                asyncio.run(sync.close())
+                database.close()
 
     def test_tc803_fifty_monthly_snapshots_do_not_keep_ten_megabytes(self):
         def rss_kib():

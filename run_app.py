@@ -252,6 +252,8 @@ async def serve(settings, credentials, options, secret, authentication, home, st
             sheet = SheetSync(settings.database_url)
             if sheet.enabled:
                 jobs["sheet"] = sheet.run
+            elif sheet.config.reason:
+                log.warning("sheet_off reason=%s", sheet.config.reason)
             if not pet_settings.default_wear or not pet_settings.decor:
                 jobs['default_wear_drain'] = lambda: drain_default_wear_loop(store)
             reactions = (DecorReactions(store, chat.characters.media, chat.usage, chat.decor.catalog, scenes,
