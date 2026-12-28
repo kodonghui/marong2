@@ -115,6 +115,8 @@ def seed(db) -> dict:
     db.admin("INSERT INTO marong.rooms (room_key, is_channel) VALUES ('room-dm', true), ('room-group', false)")
     f_dong = one("INSERT INTO marong.friends (name) VALUES (%s)", ("동희",))
     f_hk = one("INSERT INTO marong.friends (name) VALUES (%s)", ("현경",))
+    db.admin("ALTER TABLE marong.rooms ADD COLUMN owner_friend_id bigint REFERENCES marong.friends(id)")
+    i = {"f_dong": f_dong, "f_hk": f_hk}
     db.admin("INSERT INTO marong.people (user_key, name, friend_id) VALUES ('u-dong', '동희', %s), ('u-hk', '현경', %s), "
              "('u-anon', NULL, NULL)", (f_dong, f_hk))
     # 친구·공유 탭(지금 기준): 동희가 말해 준 가까운 사이, 현경은 공유 끔, 민수는 동희와 같은 단체방(기간 밖 대화)
@@ -124,7 +126,6 @@ def seed(db) -> dict:
     f_ms = one("INSERT INTO marong.friends (name) VALUES (%s)", ("민수",))
     db.admin("INSERT INTO marong.people (user_key, name, friend_id) VALUES ('u-ms', '민수', %s)", (f_ms,))
     db.admin("INSERT INTO marong.rooms (room_key, is_channel) VALUES ('room-g2', false)")
-    i = {}
     i["x1"] = msg("room-g2", "u-ms", "user", "다들 주말에 뭐 해", "2026-09-01T10:00")
     i["x2"] = msg("room-g2", "u-dong", "user", "난 집에 있을 듯", "2026-09-01T10:01")
     # 대화로 한 요청(설정은 관리자만 정해서 남기기만 함): 친구 줄에 붙이고, 친구에 안 묶인 키는 따로 한 줄
@@ -185,6 +186,24 @@ def seed(db) -> dict:
     embed("summary", i["s_new"], "room-dm", "[0.5,0.5,0.5,0.5]", "2026-10-27T11:00:10")
     # 끝 시각은 빼고
     i["z1"] = msg("room-dm", "u-dong", "user", "끝 시각에 한 말", "2026-10-27T19:00")
+
+    # TC-790: 선택한 친구가 소유한 앱/Discord DM만 고르고, 옛 1:1·공유 방은 제외한다.
+    db.admin("INSERT INTO marong.rooms (room_key,is_channel,owner_friend_id) VALUES "
+             "('app:selected',true,%s),('discord-dm:selected',true,%s),('legacy-selected',true,%s),"
+             "('discord-dm:other',true,%s)", (f_hk, f_hk, f_hk, f_dong))
+    i["selected_user"] = msg("discord-dm:selected", "u-hk", "user", "선택한 방의 말", "2026-11-01T16:00")
+    i["outside_memory"] = msg("discord-dm:other", "u-dong", "user", "다른 방의 기억", "2026-11-01T16:01")
+    i["outside_summary"] = summary("discord-dm:other", i["outside_memory"], i["outside_memory"],
+                                   "다른 방의 요약", "2026-11-01T16:01")
+    i["selected_reply"] = msg("discord-dm:selected", None, "assistant", "선택한 방의 답", "2026-11-01T16:02",
+                              i["selected_user"], {"memory": {"recall": "ok", "candidates": [
+                                  {"type": "message", "id": i["outside_memory"], "similarity": 0.9},
+                                  {"type": "summary", "id": i["outside_summary"], "similarity": 0.8}],
+                                  "recalled": [{"type": "message", "id": i["outside_memory"], "similarity": 0.9},
+                                               {"type": "summary", "id": i["outside_summary"], "similarity": 0.8}]}})
+    i["app_user"] = msg("app:selected", "u-hk", "user", "앱 방의 말", "2026-11-01T16:03")
+    i["legacy_user"] = msg("legacy-selected", "u-hk", "user", "옛 1대1 방의 말", "2026-11-01T16:04")
+    i["shared_user"] = msg("room-group", "u-hk", "user", "함께 쓰는 방의 말", "2026-11-01T16:05")
     return i
 
 
@@ -303,6 +322,49 @@ def check_tabs(report, db, i):
     return tabs
 
 
+def check_scoped_tabs(report, db, i):
+    """TC-790: friend/room scope, cross-room memory redaction, duplicate call-name guard."""
+    db.admin("INSERT INTO marong.friends (name) VALUES ('현경')")
+    i["outside_note"] = db.admin(
+        "INSERT INTO marong.notes(room_key,user_key,content,summary_id,created_at) "
+        "VALUES ('discord-dm:other','u-dong','다른 방의 메모',%s,%s) RETURNING id",
+        (i["outside_summary"], kst("2026-11-01T16:01")),
+    )[0][0]
+    i["outside_shared"] = db.admin(
+        "INSERT INTO marong.shared_notes(friend_id,content,created_at) VALUES (%s,'다른 방의 공유 메모',%s) RETURNING id",
+        (i["f_dong"], kst("2026-11-01T16:01")),
+    )[0][0]
+    candidates = [
+        {"type": "message", "id": i["outside_memory"], "similarity": 0.9},
+        {"type": "summary", "id": i["outside_summary"], "similarity": 0.8},
+        {"type": "note", "id": i["outside_note"], "similarity": 0.7},
+        {"type": "shared_note", "id": i["outside_shared"], "similarity": 0.6},
+        {"type": "call_turn", "id": 987654, "similarity": 0.5},
+        {"type": "search_result", "id": 987655, "similarity": 0.4},
+    ]
+    db.admin("UPDATE marong.messages SET meta=%s WHERE id=%s",
+             (Jsonb({"memory": {"recall": "ok", "candidates": candidates, "recalled": candidates}}),
+              i["selected_reply"]))
+    with psycopg.connect(db.app_url, row_factory=dict_row) as connection:
+        connection.read_only = True
+        tabs, counts = report.build(connection, kst("2026-11-01T00:00"), kst("2026-11-02T00:00"), TZ,
+                                    now=kst("2026-11-02T00:30"), vectors=False,
+                                    friend_ids={i["f_hk"]}, include_friends=False)
+    by = {item["name"]: item for item in tabs}
+    ids = [row[0] for row in by["대화"]["rows"] if isinstance(row[0], int)]
+    ok(ids == [i["app_user"], i["selected_reply"], i["selected_user"]], f"선택한 앱 방만 포함: {ids}")
+    ok("친구·공유" not in by, "친구·공유 탭 제외")
+    memory = [row for row in by["들어간 기억"]["rows"] if row[0] == i["selected_reply"]]
+    kinds = {row[8]: row for row in memory}
+    ok(len(memory) == 6 and all(row[10] == "(다른 방 기록)" and row[13] == "(다른 방 기록)"
+                                for row in memory), f"다른 방 또는 방 모름 기억 가림: {memory}")
+    ok(set(kinds) == {"메시지", "요약", "메모", "공유 메모", "통화", "검색 결과"},
+       f"기억 종류마다 실제 DB에서 확인: {sorted(kinds)}")
+    ok(counts["selection"]["room_keys"] == ["app:selected", "discord-dm:selected"], counts["selection"])
+    ok(counts["calls_skipped_name"] is True, "같은 이름 친구가 둘이면 통화 제외")
+    ok(all(color in ("#fff2cc", "#e8f0fe") for color in by["대화"]["colors"]), "선택 친구 노랑, 마롱이 파랑")
+
+
 def check_xlsx(report, tabs, i, tmp):
     """엑셀: 탭 내용 그대로, 수식 막기·머리줄 고정. --hours·빈 기간·stdout."""
     out = tmp / "report.xlsx"
@@ -352,141 +414,12 @@ def check_xlsx(report, tabs, i, tmp):
 
 
 def check_sheet(report, i):
-    """--sheet: 가짜 웹 앱에 보내는 모양, 실패 처리, 주소를 어디에도 출력하지 않음."""
-    os.environ["SHEET_URL"] = SHEET_URL
-    transport, seen = web_app(lambda r: httpx.Response(200, json={"ok": True, "tabs": 5}))
-    code, out = run(report, ["--sheet", "--until", UNTIL], transport)
-    ok(code == 0 and out.startswith("시트 갱신 ") and "대화 13줄 · 임베딩 3줄 · 들어간 기억 9줄 · 요약·메모 6줄" in out,
-       f"최근 30일(기본)을 보냄: {out}")
-    ok(SECRET not in out, f"시트 주소는 출력하지 않음(INFO 로그 포함): {out}")
-    ok([r.method for r in seen] == ["POST", "GET"] and str(seen[0].url) == SHEET_URL and str(seen[1].url) == ECHO_URL
-       and not seen[1].content, "POST 뒤 302 를 GET 으로 따라감(내용은 다시 안 보냄)")
-    ok(seen[0].headers["content-type"] == "application/json", "JSON 으로 보냄")
-    payload = json.loads(seen[0].content)
-    ok(set(payload) == {"updated", "tabs"} and STAMP.fullmatch(payload["updated"]), f"보내는 모양: {list(payload)}")
-    tabs = {t["name"]: t for t in payload["tabs"]}
-    ok(list(tabs) == SHEETS and all({"headers", "rows", "widths", "wrap"} <= set(t) for t in tabs.values()), "탭 모양")
-    values = [v for t in tabs.values() for r in t["rows"] for v in r]
-    ok(all(v is None or type(v) in (str, int, float) for v in values), "칸 값은 글·정수·실수·빈칸만")
-    talk = {r[0]: r for r in tabs["대화"]["rows"]}
-    ok(talk[i["o1"]][1] == "2026-10-20 20:00:00" and i["z1"] not in talk, "30일 안의 예전 대화는 넣고 끝 시각은 뺌")
-    first, last = tabs["대화"]["rows"][0], tabs["대화"]["rows"][-1]
-    ok(first[0] == i["gl"] and last[0] == i["o1"], f"최신이 위: {first[0]} … {last[0]}")
-    colors = tabs["대화"]["colors"]
-    ok(len(colors) == len(tabs["대화"]["rows"]) and colors[0] == "#e8f0fe" and colors[-1] == "#d9ead3"
-       and all(re.fullmatch(r"#[0-9a-f]{6}", c) for c in colors)
-       and all("colors" not in t for n, t in tabs.items() if n != "대화"), "대화 탭만 줄마다 색을 보냄")
-    ok("벡터 전체" not in tabs["임베딩"]["headers"] and all(len(r) == 8 for r in tabs["임베딩"]["rows"])
-       and "0.1, 0.2, 0.3, 0.4" in [r[7] for r in tabs["임베딩"]["rows"]],
-       "시트에는 벡터 전체를 안 보냄(무거워서). 앞 8개 값은 보냄")
-    ok(tabs["읽는 법"]["rows"][1][0] == f"마지막 갱신: {payload['updated']}", "읽는 법에 갱신 시각")
-    ok(any("'마롱이 > 지금 새로고침'" in r[0] for r in tabs["읽는 법"]["rows"]), "시트 읽는 법에 '지금 새로고침' 안내")
-    ok(any("필터는 새로 채운 뒤에도 그대로" in r[0] and "지워져요" in r[0] for r in tabs["읽는 법"]["rows"]),
-       "시트 읽는 법에 필터는 남고 손으로 칠한 색은 지워진다는 안내")
-
-    os.environ["SHEET_DAYS"] = "1"
-    transport, seen = web_app(lambda r: httpx.Response(200, json={"ok": True}))
-    code, out = run(report, ["--sheet", "--until", UNTIL], transport)
-    ok(code == 0 and "대화 10줄" in out, f"SHEET_DAYS: {out}")
-    del os.environ["SHEET_DAYS"]
-
-    # 실패: 종료 코드 1, 까닭은 짧게, 주소와 구글의 답 내용은 안 적음
-    def down(request):
-        raise httpx.ConnectError(f"연결 실패 {request.url}", request=request)
-    cases = [
-        ("스크립트 실패", web_app(lambda r: httpx.Response(200, json={"ok": False, "error": "비밀 " + SECRET}))[0],
-         "시트 스크립트가 실패함"),
-        ("JSON 아닌 답", web_app(lambda r: httpx.Response(200, text=f"<html>로그인 {SECRET}</html>"))[0], "답이 JSON 이 아님"),
-        ("HTTP 오류", web_app(lambda r: httpx.Response(500, text=f"오류 {SECRET}"))[0], "HTTP 500"),
-        ("연결 실패", httpx.MockTransport(down), "ConnectError"),
-    ]
-    for what, transport, why in cases:
-        code, out = run(report, ["--sheet", "--until", UNTIL], transport)
-        ok(code == 1 and f"시트 갱신 실패: {why}" in out and SECRET not in out and "비밀" not in out, f"{what}: {out}")
-
-    attempts = []
-    def transient(request):
-        attempts.append(request.content)
-        return httpx.Response(500) if len(attempts) == 1 else httpx.Response(200, json={"ok": True})
-    ok(report.send(SHEET_URL, payload, httpx.MockTransport(transient)) is None and len(attempts) == 2
-       and attempts[0] == attempts[1], "HTTP 500 뒤 같은 스냅샷을 재전송해 중복 없이 회복")
-    rejected = []
-    def forbidden(request):
-        rejected.append(request)
-        return httpx.Response(403)
-    ok(report.send(SHEET_URL, payload, httpx.MockTransport(forbidden)) == 'HTTP 403' and len(rejected) == 1,
-       "권한 오류는 반복 전송하지 않음")
-
-    for url in (None, "https://evil.example.com/macros/s/X/exec"):
-        if url:
-            os.environ["SHEET_URL"] = url
-        else:
-            del os.environ["SHEET_URL"]
-        transport, seen = web_app(lambda r: httpx.Response(200, json={"ok": True}))
-        code, out = run(report, ["--sheet"], transport)
-        ok(code == 1 and not seen and "SHEET_URL" in out and "evil" not in out, f"주소가 없거나 구글이 아니면 안 보냄: {out}")
-    os.environ.pop("SHEET_URL", None)
-
-
-def sheet_app(poll, upload=lambda: httpx.Response(200, json={"ok": True, "tabs": 5})):
-    """가짜 sheet.gs 웹 앱: 물어보기({"poll": true})에는 poll(), 탭을 받으면 upload() 로 답함(둘 다 302 를 따라온 GET 에).
-    받은 POST 내용을 차례로 남김."""
-    posts = []
-
-    def handle(request):
-        if request.method == "POST":
-            posts.append(json.loads(request.content))
-            return httpx.Response(302, headers={"Location": ECHO_URL})
-        return poll() if posts[-1].get("poll") else upload()
-    return httpx.MockTransport(handle), posts
-
-
-def check_ask(report):
-    """--sheet --if-asked: 시트에서 '지금 새로고침'을 눌렀을 때만 보내고, 할 일이 없거나 못 물으면 아무것도 안 남김."""
-    os.environ["SHEET_URL"] = SHEET_URL
-    argv = ["--sheet", "--if-asked", "--until", UNTIL]
-    transport, posts = sheet_app(lambda: httpx.Response(200, json={"ok": True, "asked": 0}))
-    code, out = run(report, argv, transport)
-    ok(code == 0 and out == "" and posts == [{"poll": True}], f"안 눌렀으면 묻기만 하고 조용히 끝: {posts} {out!r}")
-
-    transport, posts = sheet_app(lambda: httpx.Response(200, json={"ok": True, "asked": 1793023200000}))
-    code, out = run(report, argv, transport)
-    ok(code == 0 and len(posts) == 2 and posts[0] == {"poll": True} and set(posts[1]) == {"updated", "tabs"},
-       f"눌렀으면 물은 뒤 탭을 통째로 보냄: {[list(x) for x in posts]}")
-    ok(out.startswith("시트 갱신(시트에서 누름) ") and "대화 13줄 · 임베딩 3줄" in out and SECRET not in out,
-       f"보낸 결과만 남김: {out}")
-
-    def down():
-        raise httpx.ConnectError("연결 실패 " + SHEET_URL)
-    quiet = [
-        ("물어보기를 모르는 예전 sheet.gs", lambda: httpx.Response(200, json={"ok": False, "error": "tabs 없음"})),
-        ("JSON 아닌 답", lambda: httpx.Response(200, text=f"<html>로그인 {SECRET}</html>")),
-        ("HTTP 오류", lambda: httpx.Response(500, json={"ok": True, "asked": 1})),
-        ("연결 실패", down),
-        ("이상한 답", lambda: httpx.Response(200, json={"ok": True, "asked": "1793023200000"})),
-    ]
-    for what, poll in quiet:
-        transport, posts = sheet_app(poll)
+    """TC-802: retired sheet flags make no request and only show the new route."""
+    transport, seen = web_app(lambda request: httpx.Response(500))
+    for argv in (["--sheet"], ["--if-asked"], ["--sheet", "--if-asked"]):
         code, out = run(report, argv, transport)
-        ok(code == 0 and out == "" and posts == [{"poll": True}], f"{what}: 보내지 않고 조용히 끝 {out!r}")
-
-    transport, posts = sheet_app(lambda: httpx.Response(200, json={"ok": True, "asked": 1793023200000}),
-                                 lambda: httpx.Response(200, json={"ok": False, "error": "비밀 " + SECRET}))
-    code, out = run(report, argv, transport)
-    ok(code == 1 and "시트 갱신(시트에서 누름) 실패: 시트 스크립트가 실패함" in out and SECRET not in out
-       and len(posts) == 2, f"눌렀는데 못 보내면 실패로 남김(다시 묻지는 않음): {out}")
-
-    del os.environ["SHEET_URL"]
-    transport, posts = sheet_app(lambda: httpx.Response(200, json={"ok": True, "asked": 1}))
-    code, out = run(report, argv, transport)
-    ok(code == 0 and out == "" and not posts, f"주소가 없으면 묻지 않고 조용히 끝(5분 갱신이 알림): {out!r}")
-    with contextlib.redirect_stderr(io.StringIO()):
-        try:
-            report.main(["--if-asked"])
-            exited = None
-        except SystemExit as e:
-            exited = e.code
-    ok(exited == 2, "--if-asked 는 --sheet 와 같이만")
+        ok(code == 0 and not seen and "marong-app" in out and "MARONG_SHEET" in out,
+           f"옛 시트 명령은 안내만 표시: {argv} {out}")
 
 
 def check_moved(report, db):
@@ -538,8 +471,8 @@ def main():
     tabs = check_tabs(report, db, i)
     with tempfile.TemporaryDirectory(prefix="marong-report-", ignore_cleanup_errors=True) as tmp:
         check_xlsx(report, tabs, i, Path(tmp))
+    check_scoped_tabs(report, db, i)
     check_sheet(report, i)
-    check_ask(report)
     check_moved(report, db)
     db.close()
     print(f"report: all {CHECKS} checks passed")

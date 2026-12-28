@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "id": "20261229-sheet-in-app",
+  "kind": "server",
+  "title": "앱 대화 기록 시트 자동 갱신",
+  "deployedOn": "2026-12-29",
+  "app": null,
+  "backfilled": false,
+  "evidence": [
+    "PR #156"
+  ],
+  "items": [
+    {
+      "type": "improved",
+      "area": "admin",
+      "title": "기록 시트 자동 갱신",
+      "before": "기록 시트 갱신 작업이 앱 서버와 따로 실행됐어요",
+      "after": "앱 서버가 켜져 있는 동안 선택한 앱 대화를 5분마다 새 탭에 갱신하고, 다시 시작되면 자동으로 이어서 갱신해요",
+      "evidence": [
+        "PR #156"
+      ]
+    }
+  ]
+}
