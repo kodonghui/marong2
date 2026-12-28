@@ -193,10 +193,14 @@ def seed(db) -> dict:
              "('discord-dm:other',true,%s)", (f_hk, f_hk, f_hk, f_dong))
     i["selected_user"] = msg("discord-dm:selected", "u-hk", "user", "선택한 방의 말", "2026-11-01T16:00")
     i["outside_memory"] = msg("discord-dm:other", "u-dong", "user", "다른 방의 기억", "2026-11-01T16:01")
+    i["outside_summary"] = summary("discord-dm:other", i["outside_memory"], i["outside_memory"],
+                                   "다른 방의 요약", "2026-11-01T16:01")
     i["selected_reply"] = msg("discord-dm:selected", None, "assistant", "선택한 방의 답", "2026-11-01T16:02",
                               i["selected_user"], {"memory": {"recall": "ok", "candidates": [
-                                  {"type": "message", "id": i["outside_memory"], "similarity": 0.9}],
-                                  "recalled": [{"type": "message", "id": i["outside_memory"], "similarity": 0.9}]}})
+                                  {"type": "message", "id": i["outside_memory"], "similarity": 0.9},
+                                  {"type": "summary", "id": i["outside_summary"], "similarity": 0.8}],
+                                  "recalled": [{"type": "message", "id": i["outside_memory"], "similarity": 0.9},
+                                               {"type": "summary", "id": i["outside_summary"], "similarity": 0.8}]}})
     i["app_user"] = msg("app:selected", "u-hk", "user", "앱 방의 말", "2026-11-01T16:03")
     i["legacy_user"] = msg("legacy-selected", "u-hk", "user", "옛 1대1 방의 말", "2026-11-01T16:04")
     i["shared_user"] = msg("room-group", "u-hk", "user", "함께 쓰는 방의 말", "2026-11-01T16:05")
@@ -321,6 +325,26 @@ def check_tabs(report, db, i):
 def check_scoped_tabs(report, db, i):
     """TC-790: friend/room scope, cross-room memory redaction, duplicate call-name guard."""
     db.admin("INSERT INTO marong.friends (name) VALUES ('현경')")
+    i["outside_note"] = db.admin(
+        "INSERT INTO marong.notes(room_key,user_key,content,summary_id,created_at) "
+        "VALUES ('discord-dm:other','u-dong','다른 방의 메모',%s,%s) RETURNING id",
+        (i["outside_summary"], kst("2026-11-01T16:01")),
+    )[0][0]
+    i["outside_shared"] = db.admin(
+        "INSERT INTO marong.shared_notes(friend_id,content,created_at) VALUES (%s,'다른 방의 공유 메모',%s) RETURNING id",
+        (i["f_dong"], kst("2026-11-01T16:01")),
+    )[0][0]
+    candidates = [
+        {"type": "message", "id": i["outside_memory"], "similarity": 0.9},
+        {"type": "summary", "id": i["outside_summary"], "similarity": 0.8},
+        {"type": "note", "id": i["outside_note"], "similarity": 0.7},
+        {"type": "shared_note", "id": i["outside_shared"], "similarity": 0.6},
+        {"type": "call_turn", "id": 987654, "similarity": 0.5},
+        {"type": "search_result", "id": 987655, "similarity": 0.4},
+    ]
+    db.admin("UPDATE marong.messages SET meta=%s WHERE id=%s",
+             (Jsonb({"memory": {"recall": "ok", "candidates": candidates, "recalled": candidates}}),
+              i["selected_reply"]))
     with psycopg.connect(db.app_url, row_factory=dict_row) as connection:
         connection.read_only = True
         tabs, counts = report.build(connection, kst("2026-11-01T00:00"), kst("2026-11-02T00:00"), TZ,
@@ -331,8 +355,11 @@ def check_scoped_tabs(report, db, i):
     ok(ids == [i["app_user"], i["selected_reply"], i["selected_user"]], f"선택한 앱 방만 포함: {ids}")
     ok("친구·공유" not in by, "친구·공유 탭 제외")
     memory = [row for row in by["들어간 기억"]["rows"] if row[0] == i["selected_reply"]]
-    ok(len(memory) == 1 and memory[0][10] == "(다른 방 기록)" and memory[0][13] == "(다른 방 기록)",
-       f"다른 방 기억 가림: {memory}")
+    kinds = {row[8]: row for row in memory}
+    ok(len(memory) == 6 and all(row[10] == "(다른 방 기록)" and row[13] == "(다른 방 기록)"
+                                for row in memory), f"다른 방 또는 방 모름 기억 가림: {memory}")
+    ok(set(kinds) == {"메시지", "요약", "메모", "공유 메모", "통화", "검색 결과"},
+       f"기억 종류마다 실제 DB에서 확인: {sorted(kinds)}")
     ok(counts["selection"]["room_keys"] == ["app:selected", "discord-dm:selected"], counts["selection"])
     ok(counts["calls_skipped_name"] is True, "같은 이름 친구가 둘이면 통화 제외")
     ok(all(color in ("#fff2cc", "#e8f0fe") for color in by["대화"]["colors"]), "선택 친구 노랑, 마롱이 파랑")

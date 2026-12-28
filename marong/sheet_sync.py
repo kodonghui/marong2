@@ -239,6 +239,7 @@ class SheetConfig:
             return cls("0", "", (), None, state_path, "since")
         if since.tzinfo is None:
             return cls("0", "", (), None, state_path, "since")
+        since = since.astimezone(ZoneInfo("Asia/Seoul"))
         return cls(mode, url, friend_ids, since, state_path)
 
     @classmethod
@@ -256,6 +257,7 @@ class SheetConfig:
             return cls("0", "", (), None, state_path, "since")
         if since.tzinfo is None:
             return cls("0", "", (), None, state_path, "since")
+        since = since.astimezone(ZoneInfo("Asia/Seoul"))
         return cls("0", "", friend_ids, since, state_path)
 
     @property
@@ -287,6 +289,7 @@ class SheetSync:
         self._connection = None
         self._closed = False
         self._pending_asked = False
+        self._start_pending = True
         self._failure_streak = 0
         self._poll_streak = 0
         self._last_missing_log = 0.0
@@ -338,6 +341,12 @@ class SheetSync:
                         if not self._last_missing_log or now_mono - self._last_missing_log >= 3600:
                             log.warning("sheet_blocked reason=missing_rows count=%s", len(missing))
                             self._last_missing_log = now_mono
+                        if period == current:
+                            guide["rows"] = [
+                                ([f"갱신 막힘: 사라진 글 {len(missing)}개를 확인해야 합니다"]
+                                 if row and isinstance(row[0], str) and row[0].startswith("마지막 갱신:") else row)
+                                for row in guide["rows"]
+                            ]
                         continue
                     forced = ([item["name"] for item in data_tabs]
                               if first or (force and period == current) else [])
@@ -428,6 +437,7 @@ class SheetSync:
             snapshot = await loop.run_in_executor(self._executor, self._snapshot_builder,
                                                   self._now(), reason in ("start", "asked"))
             if not snapshot.tabs:
+                self._start_pending = False
                 return True
             ok, kind, status = await self.send(snapshot.tabs, self._now())
             if not ok:
@@ -438,6 +448,7 @@ class SheetSync:
             await loop.run_in_executor(self._executor, save_state, self.config.state_path, snapshot.state)
             self._failure_streak = 0
             self._pending_asked = False
+            self._start_pending = False
             if snapshot.calls_skipped_name:
                 log.warning("sheet_calls_skipped reason=name")
             size = sum(len(json.dumps(item, ensure_ascii=False).encode()) for item in snapshot.tabs)
@@ -486,7 +497,7 @@ class SheetSync:
                     asked_now = asked
                     self._pending_asked = self._pending_asked or asked
             if first or asked_now or now_mono >= next_sync:
-                reason = "start" if first else "asked" if self._pending_asked else "timer"
+                reason = "start" if self._start_pending else "asked" if self._pending_asked else "timer"
                 success = await self.sync_once(reason)
                 first = False
                 if success:

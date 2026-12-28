@@ -47,8 +47,8 @@ FILES = (
 # Filled from the reviewed tree. The release script rejects any other bundle.
 EXPECTED = {
     "run_app.py": "12474ef649d3a72b0fbd16eb84bbd75ab839d97ef416f6ea25551d8aadc6b04e",
-    "marong/report_tabs.py": "7a5181ed33a4a0b79091ce55fc40674071af66f306f48b228f8b9e8fed7ff5e7",
-    "marong/sheet_sync.py": "4faf4a40f56973f924d0462ac4c7ed71e50356deee7adde460e628c06d97dd9d",
+    "marong/report_tabs.py": "64c61353024808a8696c5dd2c6969627fe15e1851a0d454f25a14b5c8832f67b",
+    "marong/sheet_sync.py": "c5ee142ca5ca6cebe0dbec9e95c04c18c5a64612602ad9c823e4c43988932bc6",
     "marong/work_loops.py": "251c50fcf6409f3a8441adde9bc1dada923462bd64a04b38a017385dab621b56",
     "tools/report.py": "f44dcd002c1ac8b0a3925f19ce87bb6ae7e2d3c5a469c09dd62f772908e06fc9",
     "marong/changelog/20261229-sheet-in-app.json": "7b8411145aadbf93fe5811b57cd24cadc8820f14172198cf2465fb08c452a689",
@@ -224,11 +224,12 @@ def db_backup(bundle):
 
 def verify_server_import():
     result = subprocess.run(
-        ["runuser", "-u", "marong", "--", str(APP_ROOT / ".venv/bin/python"), "-c", "import run_app"],
+        ["runuser", "-u", "marong", "--", "env", "PYTHONPATH=/opt/marong-app/vendor",
+         "/opt/marong/.venv/bin/python", "-c", "import run_app"],
         cwd=APP_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     if result.returncode:
-        fail("server Python could not import run_app")
+        fail("server Python could not import run_app; run rollback-20261229-sheet-in-app.py")
 
 
 def apply(bundle):

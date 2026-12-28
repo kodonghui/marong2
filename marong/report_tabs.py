@@ -29,6 +29,14 @@ DONGHUI_COLOR, HYUNGKYUNG_COLOR = "#d9ead3", "#fff2cc"
 RECALL = {"short": "안 함(말이 짧아서)", "off": "안 함(임베딩 준비 안 됨)", "slow": "안 함(임베딩이 1.5초 넘음)",
           "error": "오류(검색 실패)"}
 UNRECORDED = "모름(기록 시작 전)"  # 답마다 넣은 기억을 적기 시작한 2026-10-26 밤 전의 답
+MEMORY_KIND_LABELS = {
+    "message": "메시지",
+    "summary": "요약",
+    "note": "메모",
+    "shared_note": "공유 메모",
+    "call_turn": "통화",
+    "search_result": "검색 결과",
+}
 
 
 def speaker_color(role: str, name: str | None) -> str:
@@ -151,7 +159,8 @@ def hits(memory: dict, field: str) -> list[tuple[str, int, float | None]]:
     for h in memory.get(field) or []:
         try:
             sim = h.get("similarity")
-            out.append(("summary" if h.get("type") == "summary" else "message", int(h["id"]),
+            kind = h.get("type") if h.get("type") in MEMORY_KIND_LABELS else "unknown"
+            out.append((kind, int(h["id"]),
                         None if sim is None else float(sim)))
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
@@ -265,7 +274,10 @@ def fetch(c, start: datetime, until: datetime, vectors: bool = True, *, room_key
     for m in data["messages"]:
         memory = (m["meta"] or {}).get("memory") or {}
         for t, i, _ in hits(memory, "candidates") + hits(memory, "recalled"):
-            (sum_ids if t == "summary" else msg_ids).add(i)
+            if t == "summary":
+                sum_ids.add(i)
+            elif t == "message":
+                msg_ids.add(i)
         if m["reply_to"]:
             msg_ids.add(m["reply_to"])
     data["ref_messages"] = {r["id"]: r for r in c.execute(
@@ -274,7 +286,7 @@ def fetch(c, start: datetime, until: datetime, vectors: bool = True, *, room_key
         + forget_filter(available, "'message'", "m.id") + forget_filter(available, "'message'", "m.reply_to"),
         (sorted(msg_ids),)).fetchall()}
     data["ref_summaries"] = {r["id"]: r for r in c.execute(
-        f"SELECT s.id,{summary} AS content FROM marong.summaries s WHERE s.id = ANY(%s)"
+        f"SELECT s.id,s.room_key,{summary} AS content FROM marong.summaries s WHERE s.id = ANY(%s)"
         + forget_filter(available, "'summary'", "s.id", rewritten=True), (sorted(sum_ids),)).fetchall()}
     data["ref_messages"] = {id: row for id, row in data["ref_messages"].items() if not report_private(row)}
     data["ref_summaries"] = {id: row for id, row in data["ref_summaries"].items() if not report_private(row)}
@@ -286,9 +298,10 @@ def fetch(c, start: datetime, until: datetime, vectors: bool = True, *, room_key
         "LEFT JOIN marong.people p ON p.user_key = m.user_key "
         "WHERE m.role = 'user' AND m.room_key = ANY(%s)", (room_keys,)).fetchall()
     if selected_rooms is not None:
-        for row in data["ref_messages"].values():
+        for row in [*data["ref_messages"].values(), *data["ref_summaries"].values()]:
             if row["room_key"] not in selected_rooms:
-                row["name"] = "(다른 방 기록)"
+                if "name" in row:
+                    row["name"] = "(다른 방 기록)"
                 row["content"] = "(다른 방 기록)"
     data["selection"] = {
         "friend_ids": list(selected_friends or ()),
@@ -494,6 +507,8 @@ def build(c, start: datetime, until: datetime, tz, now: datetime | None = None, 
         meta = m["meta"] or {}
         memory = meta.get("memory")
         asked = ref_msgs.get(m["reply_to"]) if m["reply_to"] else None
+        if m["reply_to"] and asked is None:
+            asked = {"content": "(다른 방 기록)"}
         base = [m["id"], at(m["created_at"]), room(m["room_key"]),
                 (asked or {}).get("content") if m["reply_to"] else ("(선톡)" if meta.get("proactive") else
                                                                     "(못 받은 전화)" if meta.get("missed") else
@@ -517,7 +532,10 @@ def build(c, start: datetime, until: datetime, tz, now: datetime | None = None, 
             continue
         put_keys = {(t, i) for t, i, _ in put}
         for rank, (t, i, sim) in enumerate(listed, 1):
-            src = ref_sums.get(i) if t == "summary" else ref_msgs.get(i)
+            src = ref_sums.get(i) if t == "summary" else ref_msgs.get(i) if t == "message" else None
+            if src is None:
+                src = {"content": "(다른 방 기록)", "name": "(다른 방 기록)",
+                       "role": "user", "user_key": None}
             if (t, i) in put_keys:
                 verdict = "넣음"
             elif src is not None and not src["content"]:
@@ -528,9 +546,10 @@ def build(c, start: datetime, until: datetime, tz, now: datetime | None = None, 
                 verdict = "안 넣음(흔한 낱말이거나 개수 초과)"
             else:
                 verdict = "안 넣음(개수 초과)"
-            who = "요약" if t == "summary" else (speaker(src) if src else "-")
+            who = "요약" if t == "summary" and src["content"] != "(다른 방 기록)" else (
+                speaker(src) if t == "message" and src["content"] != "(다른 방 기록)" else "(다른 방 기록)")
             rows.append(base + ["함" if status == "ok" else RECALL.get(status, "함"), also(memory), rank,
-                                "요약" if t == "summary" else "메시지", i, who,
+                                MEMORY_KIND_LABELS.get(t, "알 수 없음"), i, who,
                                 None if sim is None else round(sim, 3), verdict, (src or {}).get("content")])
     tabs.append(tab("들어간 기억", ["답 번호", "답 시각", "방", "친구가 한 말", f"마롱이 답(앞 {REPLY_CHARS}자)",
                                 "임베딩 검색", "같이 넣은 기억", "순위", "찾은 것 종류", "찾은 것 번호", "누구 말",

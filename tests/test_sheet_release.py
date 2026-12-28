@@ -83,6 +83,20 @@ class SheetReleaseTest(unittest.TestCase):
         production = load_script("sheet_release_paths", ROOT / "deploy/release-20261229-sheet-in-app.py")
         targets = dict(production.FILES)
         self.assertEqual(targets["tools/report.py"], production.APP_ROOT / "tools/report.py")
+        self.assertEqual(production.EXPECTED,
+                         {name: digest((ROOT / name).read_bytes()) for name, _ in production.FILES})
+
+    def test_import_uses_service_python_and_failure_names_rollback(self):
+        production = load_script("sheet_release_import", ROOT / "deploy/release-20261229-sheet-in-app.py")
+        service = (ROOT / "deploy/marong-app.service").read_text(encoding="utf-8")
+        service_python = next(line.split("=", 1)[1].split()[0] for line in service.splitlines()
+                              if line.startswith("ExecStart="))
+        expected = ["runuser", "-u", "marong", "--", "env", "PYTHONPATH=/opt/marong-app/vendor",
+                    service_python, "-c", "import run_app"]
+        with patch.object(production.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as called:
+            with self.assertRaisesRegex(SystemExit, "rollback-20261229-sheet-in-app.py"):
+                production.verify_server_import()
+        self.assertEqual(called.call_args.args[0], expected)
 
     def test_apply_and_rollback_in_temporary_tree(self):
         commands = []
